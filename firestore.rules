@@ -1,0 +1,253 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidChannelCode(code) {
+      return code is string && code.size() >= 2 && code.size() <= 24 && code.matches('^[A-Z0-9_\\-]+$');
+    }
+
+    // Group chat channels capped at 3 members; no root list allowed to prevent enumeration
+    match /channels/{channelCode} {
+      allow get: if isValidChannelCode(channelCode);
+      allow list: if false;
+      allow create: if isValidChannelCode(channelCode)
+        && request.resource.data.keys().hasAll([
+          'channelCode', 'createdBy', 'memberIds', 'vanishMode', 'vanishTimerSec', 'createdAt', 'updatedAt'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'channelCode', 'createdBy', 'memberIds', 'vanishMode', 'vanishTimerSec', 'createdAt', 'updatedAt'
+        ])
+        && request.resource.data.channelCode == channelCode
+        && request.resource.data.createdBy is string && request.resource.data.createdBy.size() >= 1 && request.resource.data.createdBy.size() <= 128
+        && request.resource.data.memberIds is list
+        && request.resource.data.memberIds.size() == 1
+        && request.resource.data.createdBy in request.resource.data.memberIds
+        && request.resource.data.vanishMode is bool
+        && request.resource.data.vanishTimerSec is int && request.resource.data.vanishTimerSec >= 0 && request.resource.data.vanishTimerSec <= 86400
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if isValidChannelCode(channelCode)
+        && request.resource.data.updatedAt == request.time
+        && (
+          // Action: Join channel (max 3 members enforced)
+          (
+            resource.data.memberIds.size() < 3
+            && request.resource.data.memberIds is list
+            && request.resource.data.memberIds.size() == resource.data.memberIds.size() + 1
+            && request.resource.data.memberIds.hasAll(resource.data.memberIds)
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberIds', 'updatedAt'])
+          )
+          // Action: Leave channel
+          || (
+            resource.data.memberIds.size() >= 1
+            && request.resource.data.memberIds is list
+            && request.resource.data.memberIds.size() == resource.data.memberIds.size() - 1
+            && resource.data.memberIds.hasAll(request.resource.data.memberIds)
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberIds', 'updatedAt'])
+          )
+          // Action: Toggle vanish settings
+          || (
+            request.resource.data.vanishMode is bool
+            && request.resource.data.vanishTimerSec is int && request.resource.data.vanishTimerSec >= 0 && request.resource.data.vanishTimerSec <= 86400
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['vanishMode', 'vanishTimerSec', 'updatedAt'])
+          )
+        );
+      allow delete: if false;
+
+      match /members/{memberId} {
+        allow get: if isValidId(memberId) && exists(/databases/$(database)/documents/channels/$(channelCode));
+        allow list: if exists(/databases/$(database)/documents/channels/$(channelCode));
+        allow create: if isValidId(memberId)
+          && isValidChannelCode(channelCode)
+          && request.resource.data.keys().hasAll(['id', 'channelCode', 'guestName', 'online', 'joinedAt', 'lastSeenAt'])
+          && request.resource.data.keys().hasOnly(['id', 'channelCode', 'guestName', 'online', 'joinedAt', 'lastSeenAt'])
+          && request.resource.data.id == memberId
+          && request.resource.data.channelCode == channelCode
+          && request.resource.data.guestName is string && request.resource.data.guestName.size() >= 1 && request.resource.data.guestName.size() <= 30
+          && request.resource.data.online is bool
+          && request.resource.data.joinedAt == request.time
+          && request.resource.data.lastSeenAt == request.time
+          && memberId in getAfter(/databases/$(database)/documents/channels/$(channelCode)).data.memberIds;
+        allow update: if isValidId(memberId)
+          && request.resource.data.guestName is string && request.resource.data.guestName.size() >= 1 && request.resource.data.guestName.size() <= 30
+          && request.resource.data.online is bool
+          && request.resource.data.lastSeenAt == request.time
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['guestName', 'online', 'lastSeenAt'])
+          && exists(/databases/$(database)/documents/channels/$(channelCode));
+        allow delete: if isValidId(memberId) && exists(/databases/$(database)/documents/channels/$(channelCode));
+      }
+
+      match /messages/{messageId} {
+        allow get: if isValidId(messageId) && exists(/databases/$(database)/documents/channels/$(channelCode));
+        allow list: if exists(/databases/$(database)/documents/channels/$(channelCode));
+        allow create: if isValidId(messageId)
+          && isValidChannelCode(channelCode)
+          && request.resource.data.keys().hasAll([
+            'id', 'channelCode', 'senderId', 'senderName', 'type', 'vanish', 'seenBy', 'createdAtMs', 'createdAt'
+          ])
+          && request.resource.data.keys().hasOnly([
+            'id', 'channelCode', 'senderId', 'senderName', 'type', 'text', 'mediaUrl', 'mediaId',
+            'mimeType', 'caption', 'durationSec', 'replyTo', 'vanish', 'seenBy', 'createdAtMs', 'createdAt'
+          ])
+          && request.resource.data.id == messageId
+          && request.resource.data.channelCode == channelCode
+          && request.resource.data.senderId is string && request.resource.data.senderId.size() >= 1 && request.resource.data.senderId.size() <= 64
+          && request.resource.data.senderName is string && request.resource.data.senderName.size() >= 1 && request.resource.data.senderName.size() <= 30
+          && request.resource.data.type in ['text', 'photo', 'video', 'voice']
+          && (!('text' in request.resource.data) || (request.resource.data.text is string && request.resource.data.text.size() <= 4000))
+          && (!('mediaUrl' in request.resource.data) || (request.resource.data.mediaUrl is string && request.resource.data.mediaUrl.size() <= 500))
+          && (!('mediaId' in request.resource.data) || (request.resource.data.mediaId is string && request.resource.data.mediaId.size() <= 128))
+          && (!('mimeType' in request.resource.data) || (request.resource.data.mimeType is string && request.resource.data.mimeType.size() <= 100))
+          && (!('caption' in request.resource.data) || (request.resource.data.caption is string && request.resource.data.caption.size() <= 300))
+          && (!('durationSec' in request.resource.data) || (request.resource.data.durationSec is int && request.resource.data.durationSec >= 0 && request.resource.data.durationSec <= 3600))
+          && (!('replyTo' in request.resource.data) || (
+            request.resource.data.replyTo is map
+            && request.resource.data.replyTo.keys().hasAll(['id', 'senderId', 'senderName', 'type'])
+            && request.resource.data.replyTo.keys().hasOnly(['id', 'senderId', 'senderName', 'type', 'text', 'caption'])
+            && request.resource.data.replyTo.id is string && request.resource.data.replyTo.id.size() <= 128
+            && request.resource.data.replyTo.senderId is string && request.resource.data.replyTo.senderId.size() <= 64
+            && request.resource.data.replyTo.senderName is string && request.resource.data.replyTo.senderName.size() <= 30
+            && request.resource.data.replyTo.type in ['text', 'photo', 'video', 'voice']
+            && (!('text' in request.resource.data.replyTo) || (request.resource.data.replyTo.text is string && request.resource.data.replyTo.text.size() <= 300))
+            && (!('caption' in request.resource.data.replyTo) || (request.resource.data.replyTo.caption is string && request.resource.data.replyTo.caption.size() <= 200))
+          ))
+          && request.resource.data.vanish is bool
+          && request.resource.data.seenBy is list && request.resource.data.seenBy.size() >= 1 && request.resource.data.seenBy.size() <= 3
+          && request.resource.data.seenBy[0] is string && request.resource.data.seenBy[0].size() <= 64
+          && request.resource.data.createdAtMs is int && request.resource.data.createdAtMs > 0
+          && request.resource.data.createdAt == request.time
+          && exists(/databases/$(database)/documents/channels/$(channelCode))
+          && request.resource.data.senderId in get(/databases/$(database)/documents/channels/$(channelCode)).data.memberIds;
+        allow update: if isValidId(messageId)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['seenBy'])
+          && request.resource.data.seenBy is list
+          && request.resource.data.seenBy.size() >= 1 && request.resource.data.seenBy.size() <= 3
+          && request.resource.data.seenBy[0] is string && request.resource.data.seenBy[0].size() <= 64
+          && exists(/databases/$(database)/documents/channels/$(channelCode));
+        allow delete: if isValidId(messageId) && exists(/databases/$(database)/documents/channels/$(channelCode));
+      }
+
+      match /media/{mediaId} {
+        allow get: if isValidId(mediaId) && exists(/databases/$(database)/documents/channels/$(channelCode));
+        allow list: if false;
+        allow create: if isValidId(mediaId)
+          && isValidChannelCode(channelCode)
+          && request.resource.data.keys().hasAll(['id', 'channelCode', 'senderId', 'mimeType', 'chunkCount', 'totalBytes', 'createdAt'])
+          && request.resource.data.keys().hasOnly(['id', 'channelCode', 'senderId', 'mimeType', 'chunkCount', 'totalBytes', 'createdAt'])
+          && request.resource.data.id == mediaId
+          && request.resource.data.channelCode == channelCode
+          && request.resource.data.senderId is string && request.resource.data.senderId.size() >= 1 && request.resource.data.senderId.size() <= 64
+          && request.resource.data.mimeType is string && request.resource.data.mimeType.size() >= 1 && request.resource.data.mimeType.size() <= 100
+          && request.resource.data.chunkCount is int && request.resource.data.chunkCount >= 1 && request.resource.data.chunkCount <= 30
+          && request.resource.data.totalBytes is int && request.resource.data.totalBytes >= 1 && request.resource.data.totalBytes <= 15728640
+          && request.resource.data.createdAt == request.time
+          && exists(/databases/$(database)/documents/channels/$(channelCode))
+          && request.resource.data.senderId in get(/databases/$(database)/documents/channels/$(channelCode)).data.memberIds;
+        allow update: if false;
+        allow delete: if isValidId(mediaId) && exists(/databases/$(database)/documents/channels/$(channelCode));
+
+        match /chunks/{chunkId} {
+          allow get: if isValidId(chunkId) && exists(/databases/$(database)/documents/channels/$(channelCode));
+          allow list: if exists(/databases/$(database)/documents/channels/$(channelCode));
+          allow create: if isValidId(chunkId)
+            && isValidChannelCode(channelCode)
+            && request.resource.data.keys().hasAll(['index', 'channelCode', 'mediaId', 'data'])
+            && request.resource.data.keys().hasOnly(['index', 'channelCode', 'mediaId', 'data'])
+            && request.resource.data.index is int && request.resource.data.index >= 0 && request.resource.data.index < 30
+            && request.resource.data.channelCode == channelCode
+            && request.resource.data.mediaId == mediaId
+            && request.resource.data.data is string && request.resource.data.data.size() >= 1 && request.resource.data.data.size() <= 750000
+            && exists(/databases/$(database)/documents/channels/$(channelCode));
+          allow update: if false;
+          allow delete: if isValidId(chunkId) && exists(/databases/$(database)/documents/channels/$(channelCode));
+        }
+      }
+    }
+
+    // Real-time online Ludo private tables capped at 4 players; no root list allowed
+    match /ludoRooms/{roomCode} {
+      allow get: if isValidChannelCode(roomCode);
+      allow list: if false;
+      allow create: if isValidChannelCode(roomCode)
+        && request.resource.data.keys().hasAll([
+          'roomCode', 'createdBy', 'playerIds', 'players', 'tokens', 'turnIndex', 'diceValue', 'phase',
+          'movableTokens', 'winner', 'bubbleText', 'bubbleColor', 'bubbleSenderId', 'bubbleTs', 'createdAt', 'updatedAt'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'roomCode', 'createdBy', 'playerIds', 'players', 'tokens', 'turnIndex', 'diceValue', 'phase',
+          'movableTokens', 'winner', 'bubbleText', 'bubbleColor', 'bubbleSenderId', 'bubbleTs', 'createdAt', 'updatedAt'
+        ])
+        && request.resource.data.roomCode == roomCode
+        && request.resource.data.createdBy is string && request.resource.data.createdBy.size() >= 1 && request.resource.data.createdBy.size() <= 64
+        && request.resource.data.playerIds is list && request.resource.data.playerIds.size() == 1
+        && request.resource.data.createdBy in request.resource.data.playerIds
+        && request.resource.data.players is list && request.resource.data.players.size() == 1 && request.resource.data.players[0] is map
+        && request.resource.data.tokens is map
+        && request.resource.data.tokens.keys().hasAll(['red', 'green', 'yellow', 'blue'])
+        && request.resource.data.tokens.keys().hasOnly(['red', 'green', 'yellow', 'blue'])
+        && request.resource.data.tokens.red is list && request.resource.data.tokens.red.size() == 4
+        && request.resource.data.tokens.green is list && request.resource.data.tokens.green.size() == 4
+        && request.resource.data.tokens.yellow is list && request.resource.data.tokens.yellow.size() == 4
+        && request.resource.data.tokens.blue is list && request.resource.data.tokens.blue.size() == 4
+        && request.resource.data.turnIndex is int && request.resource.data.turnIndex >= 0 && request.resource.data.turnIndex <= 10
+        && request.resource.data.diceValue is int && request.resource.data.diceValue >= 1 && request.resource.data.diceValue <= 6
+        && request.resource.data.phase in ['roll', 'move', 'gameover']
+        && request.resource.data.movableTokens is list && request.resource.data.movableTokens.size() <= 4
+        && request.resource.data.winner is string && request.resource.data.winner.size() <= 40
+        && request.resource.data.bubbleText is string && request.resource.data.bubbleText.size() <= 120
+        && request.resource.data.bubbleColor in ['red', 'green', 'yellow', 'blue']
+        && request.resource.data.bubbleSenderId is string && request.resource.data.bubbleSenderId.size() <= 64
+        && request.resource.data.bubbleTs is int && request.resource.data.bubbleTs >= 0
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if isValidChannelCode(roomCode)
+        && request.resource.data.updatedAt == request.time
+        && (
+          // Action: Join room or update player profile (max 4 players)
+          (
+            request.resource.data.playerIds is list
+            && request.resource.data.playerIds.size() >= resource.data.playerIds.size()
+            && request.resource.data.playerIds.size() <= 4
+            && request.resource.data.playerIds.hasAll(resource.data.playerIds)
+            && request.resource.data.players is list && request.resource.data.players.size() >= 1 && request.resource.data.players.size() <= 4
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['playerIds', 'players', 'updatedAt'])
+          )
+          // Action: Dice roll, token move, turn transition, or victory
+          || (
+            (resource.data.phase != 'gameover' || (request.resource.data.phase == 'roll' && request.resource.data.winner == ''))
+            && request.resource.data.tokens is map
+            && request.resource.data.tokens.keys().hasAll(['red', 'green', 'yellow', 'blue'])
+            && request.resource.data.tokens.keys().hasOnly(['red', 'green', 'yellow', 'blue'])
+            && request.resource.data.turnIndex is int && request.resource.data.turnIndex >= 0 && request.resource.data.turnIndex <= 10
+            && request.resource.data.diceValue is int && request.resource.data.diceValue >= 1 && request.resource.data.diceValue <= 6
+            && request.resource.data.phase in ['roll', 'move', 'gameover']
+            && request.resource.data.movableTokens is list && request.resource.data.movableTokens.size() <= 4
+            && request.resource.data.winner is string && request.resource.data.winner.size() <= 40
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'tokens', 'turnIndex', 'diceValue', 'phase', 'movableTokens', 'winner', 'updatedAt'
+            ])
+          )
+          // Action: Send emoji or quick chat reaction bubble
+          || (
+            request.resource.data.bubbleText is string && request.resource.data.bubbleText.size() <= 120
+            && request.resource.data.bubbleColor in ['red', 'green', 'yellow', 'blue']
+            && request.resource.data.bubbleSenderId is string && request.resource.data.bubbleSenderId.size() <= 64
+            && request.resource.data.bubbleTs is int && request.resource.data.bubbleTs >= 0
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'bubbleText', 'bubbleColor', 'bubbleSenderId', 'bubbleTs', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if false;
+    }
+  }
+}
