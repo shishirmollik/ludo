@@ -53,7 +53,7 @@ import {
   updatePushPreferences,
 } from '../utils/notifications';
 import { soundFX } from '../utils/sound';
-import { getApiUrl, getWsUrl, resolveMediaUrl } from '../utils/network';
+import { getApiUrl, getServerBaseUrl, getWsUrl, resolveMediaUrl } from '../utils/network';
 import {
   checkCloudChannelCapacity,
   clearCloudMessages,
@@ -65,6 +65,7 @@ import {
   markCloudMessagesSeen,
   MAX_CHANNEL_MEMBERS,
   normalizeChannelCode,
+  normalizePlayableMimeType,
   resolveCloudMediaUrl,
   sanitizeDeviceGuestId,
   saveCloudMessage,
@@ -90,7 +91,7 @@ function getSenderAccent(senderId: string) {
   return SENDER_ACCENTS[hash % SENDER_ACCENTS.length];
 }
 
-function useResolvedMediaSrc(rawUrl?: string) {
+function useResolvedMediaSrc(rawUrl?: string, mimeType?: string) {
   const [state, setState] = useState<{ src: string | undefined; loading: boolean; error: boolean }>(() => {
     if (!rawUrl) return { src: undefined, loading: false, error: false };
     if (!isFirestoreMediaUrl(rawUrl)) return { src: resolveMediaUrl(rawUrl), loading: false, error: false };
@@ -109,7 +110,7 @@ function useResolvedMediaSrc(rawUrl?: string) {
 
     let cancelled = false;
     setState({ src: undefined, loading: true, error: false });
-    resolveCloudMediaUrl(rawUrl)
+    resolveCloudMediaUrl(rawUrl, mimeType)
       .then((blobUrl) => {
         if (!cancelled) setState({ src: blobUrl, loading: false, error: false });
       })
@@ -120,27 +121,28 @@ function useResolvedMediaSrc(rawUrl?: string) {
     return () => {
       cancelled = true;
     };
-  }, [rawUrl]);
+  }, [rawUrl, mimeType]);
 
   return state;
 }
 
 const CloudPhoto: React.FC<{
   mediaUrl?: string;
+  mimeType?: string;
   alt: string;
   className: string;
-}> = ({ mediaUrl, alt, className }) => {
-  const { src, loading, error } = useResolvedMediaSrc(mediaUrl);
+}> = ({ mediaUrl, mimeType, alt, className }) => {
+  const { src, loading, error } = useResolvedMediaSrc(mediaUrl, mimeType);
   if (loading) {
     return (
-      <div className="min-h-[140px] min-w-[180px] bg-zinc-900 flex items-center justify-center">
-        <Loader2 className="w-5 h-5 text-indigo-300 animate-spin" />
+      <div className="min-h-[140px] min-w-[180px] bg-white/[0.06] backdrop-blur-md flex items-center justify-center">
+        <Loader2 className="w-5 h-5 text-sky-300 animate-spin" />
       </div>
     );
   }
   if (error || !src) {
     return (
-      <div className="min-h-[120px] min-w-[160px] bg-zinc-900 flex items-center justify-center px-3 text-xs text-slate-400">
+      <div className="min-h-[120px] min-w-[160px] bg-white/[0.05] backdrop-blur-md flex items-center justify-center px-3 text-xs text-slate-300">
         Photo unavailable
       </div>
     );
@@ -150,35 +152,90 @@ const CloudPhoto: React.FC<{
 
 const CloudVideo: React.FC<{
   mediaUrl?: string;
+  mimeType?: string;
   className: string;
   autoPlay?: boolean;
   controls?: boolean;
   muted?: boolean;
   preload?: 'none' | 'metadata' | 'auto';
-}> = ({ mediaUrl, className, autoPlay, controls, muted, preload = 'metadata' }) => {
-  const { src, loading, error } = useResolvedMediaSrc(mediaUrl);
+}> = ({ mediaUrl, mimeType, className, autoPlay, controls, muted, preload = 'metadata' }) => {
+  const { src, loading, error } = useResolvedMediaSrc(mediaUrl, mimeType);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [dataFallbackUrl, setDataFallbackUrl] = useState<string | undefined>(undefined);
+  const [videoError, setVideoError] = useState(false);
+
+  useEffect(() => {
+    setDataFallbackUrl(undefined);
+    setVideoError(false);
+  }, [src]);
+
+  const activeSrc = dataFallbackUrl || src;
+
+  const handleVideoError = () => {
+    if (src && src.startsWith('blob:') && !dataFallbackUrl) {
+      fetch(src)
+        .then((res) => res.blob())
+        .then((rawBlob) => {
+          const normalizedBlob = new Blob([rawBlob], {
+            type: normalizePlayableMimeType(mimeType || rawBlob.type || 'video/mp4'),
+          });
+          const reader = new FileReader();
+          reader.onloadend = () => {
+            if (typeof reader.result === 'string') {
+              setDataFallbackUrl(reader.result);
+            } else {
+              setVideoError(true);
+            }
+          };
+          reader.onerror = () => setVideoError(true);
+          reader.readAsDataURL(normalizedBlob);
+        })
+        .catch(() => setVideoError(true));
+      return;
+    }
+    setVideoError(true);
+  };
+
   if (loading) {
     return (
-      <div className="min-h-[140px] min-w-[180px] bg-zinc-900 flex items-center justify-center">
-        <Loader2 className="w-5 h-5 text-indigo-300 animate-spin" />
+      <div className="min-h-[140px] min-w-[180px] bg-white/[0.06] backdrop-blur-md flex items-center justify-center">
+        <Loader2 className="w-5 h-5 text-sky-300 animate-spin" />
       </div>
     );
   }
-  if (error || !src) {
+  if (error || videoError || !activeSrc) {
     return (
-      <div className="min-h-[120px] min-w-[180px] bg-zinc-900 flex items-center justify-center px-3 text-xs text-slate-400">
-        Video unavailable
+      <div className="min-h-[120px] min-w-[180px] bg-white/[0.05] backdrop-blur-md flex flex-col items-center justify-center gap-1 px-3 text-xs text-slate-300 text-center">
+        <Video className="w-5 h-5 text-slate-400" />
+        <span>Video unavailable on this device</span>
       </div>
     );
   }
   return (
     <video
-      src={src}
+      ref={videoRef}
+      src={activeSrc}
       autoPlay={autoPlay}
       controls={controls}
       playsInline
       muted={muted}
       preload={preload}
+      onLoadedMetadata={(e) => {
+        const el = e.currentTarget;
+        if (autoPlay) {
+          el.play().catch(() => {
+            el.muted = true;
+            void el.play().catch(() => {});
+          });
+        } else if (muted && !controls && el.currentTime === 0) {
+          try {
+            el.currentTime = Math.min(0.1, (el.duration || 1) * 0.05);
+          } catch {
+            // ignore seek restrictions before buffer
+          }
+        }
+      }}
+      onError={handleVideoError}
       className={className}
     />
   );
@@ -186,20 +243,21 @@ const CloudVideo: React.FC<{
 
 const CloudAudio: React.FC<{
   mediaUrl?: string;
+  mimeType?: string;
   className: string;
   autoPlay?: boolean;
-}> = ({ mediaUrl, className, autoPlay }) => {
-  const { src, loading, error } = useResolvedMediaSrc(mediaUrl);
+}> = ({ mediaUrl, mimeType, className, autoPlay }) => {
+  const { src, loading, error } = useResolvedMediaSrc(mediaUrl, mimeType);
   if (loading) {
     return (
-      <div className="h-8 flex items-center gap-2 text-[11px] text-slate-300">
+      <div className="h-8 flex items-center gap-2 text-[11px] text-slate-200">
         <Loader2 className="w-3.5 h-3.5 animate-spin" />
         <span>Loading audio...</span>
       </div>
     );
   }
   if (error || !src) {
-    return <span className="text-[11px] text-slate-400">Audio unavailable</span>;
+    return <span className="text-[11px] text-slate-300">Audio unavailable</span>;
   }
   return <audio src={src} autoPlay={autoPlay} controls preload="metadata" className={className} />;
 };
@@ -622,7 +680,8 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
         }
         if (document.activeElement === messageInputRef.current) {
           requestAnimationFrame(() => {
-            messagesEndRef.current?.scrollIntoView({ block: 'end' });
+            const scroller = messagesScrollRef.current;
+            if (scroller) scroller.scrollTop = scroller.scrollHeight;
           });
         }
       } else {
@@ -646,9 +705,11 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     };
   }, [joinedRoom]);
 
-  // Auto-scroll to bottom when messages, typing, or reply bar update
+  // Auto-scroll to bottom inside the message container without nudging outer keyboard viewport
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    const scroller = messagesScrollRef.current;
+    if (!scroller) return;
+    scroller.scrollTo({ top: scroller.scrollHeight, behavior: 'smooth' });
   }, [messages, typingUsers, replyingTo]);
 
   // Authoritative Cloud Firestore Real-time Sync + Best-Effort Typing/Push WS
@@ -928,16 +989,23 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     }
   }, [messages, joinedRoom, roomCode, effectiveGuestId, vanishTimerSec]);
 
-  const sendTextMessage = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const sendTextMessage = async (e?: React.FormEvent) => {
+    e?.preventDefault();
     const trimmed = textInput.trim();
-    if (!trimmed || !roomCode) return;
+    if (!trimmed || !roomCode) {
+      messageInputRef.current?.focus({ preventScroll: true });
+      return;
+    }
 
     const msgId = crypto.randomUUID();
     const replyRef = replyingToRef.current ? buildReplyRef(replyingToRef.current) : undefined;
     setTextInput('');
     setReplyingTo(null);
     replyingToRef.current = null;
+    messageInputRef.current?.focus({ preventScroll: true });
+    requestAnimationFrame(() => {
+      messageInputRef.current?.focus({ preventScroll: true });
+    });
     if (wsRef.current?.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: 'chat:typing', isTyping: false }));
     }
@@ -1002,7 +1070,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
       durationSec?: number;
     }) => {
       if (!roomCode) throw new Error('Join a channel first.');
-      const cleanMime = (payload.mimeType || 'application/octet-stream').split(';')[0].trim();
+      const cleanMime = normalizePlayableMimeType(payload.mimeType || 'application/octet-stream');
 
       let uploadBlob = payload.blob;
       if (!uploadBlob && payload.dataUrl) {
@@ -1015,51 +1083,77 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
 
       let uploaded: { mediaId: string; mediaUrl: string; mimeType: string } | null = null;
 
-      // Try Express binary upload first (supports up to 45MB when backend is active)
-      try {
-        const res = await fetch(
-          getApiUrl(
-            `/api/chat/media-bin?roomCode=${encodeURIComponent(
-              roomCode
-            )}&mimeType=${encodeURIComponent(cleanMime)}`
-          ),
-          {
-            method: 'POST',
-            headers: {
-              'Content-Type': cleanMime,
-              'X-Room-Code': roomCode,
-              'X-Mime-Type': cleanMime,
-            },
-            body: uploadBlob,
-          }
-        );
-        const contentType = res.headers.get('content-type') || '';
-        if (res.ok && contentType.includes('application/json')) {
-          const json = (await res.json()) as {
-            mediaId?: string;
-            mediaUrl?: string;
-            mimeType?: string;
-          };
-          if (json.mediaId && json.mediaUrl) {
-            uploaded = {
-              mediaId: json.mediaId,
-              mediaUrl: json.mediaUrl,
-              mimeType: json.mimeType || cleanMime,
-            };
-          }
+      // Prefer portable Cloud Firestore chunked media (<=10MB) so Web & APK both play seamlessly
+      if (uploadBlob.size <= 10 * 1024 * 1024) {
+        try {
+          uploaded = await uploadMediaToCloud({
+            channelCode: roomCode,
+            senderId: effectiveGuestId,
+            blob: uploadBlob,
+            mimeType: cleanMime,
+          });
+        } catch {
+          // Fall through to Express upload if Firestore upload fails transiently
         }
-      } catch {
-        // Fallback to Cloud Firestore chunked upload below
       }
 
-      // Automatic Cloud Firestore fallback (works on ludo-star-offline.ai.studio, APK & offline-tolerant hosts)
+      // Express binary upload fallback (for >10MB files when backend is reachable)
       if (!uploaded) {
-        uploaded = await uploadMediaToCloud({
-          channelCode: roomCode,
-          senderId: effectiveGuestId,
-          blob: uploadBlob,
-          mimeType: cleanMime,
-        });
+        try {
+          const res = await fetch(
+            getApiUrl(
+              `/api/chat/media-bin?roomCode=${encodeURIComponent(
+                roomCode
+              )}&mimeType=${encodeURIComponent(cleanMime)}`
+            ),
+            {
+              method: 'POST',
+              headers: {
+                'Content-Type': cleanMime,
+                'X-Room-Code': roomCode,
+                'X-Mime-Type': cleanMime,
+              },
+              body: uploadBlob,
+            }
+          );
+          const contentType = res.headers.get('content-type') || '';
+          if (res.ok && contentType.includes('application/json')) {
+            const json = (await res.json()) as {
+              mediaId?: string;
+              mediaUrl?: string;
+              mimeType?: string;
+            };
+            if (json.mediaId && json.mediaUrl) {
+              let resolvedUrl = json.mediaUrl;
+              if (resolvedUrl.startsWith('/')) {
+                const remoteBase = getServerBaseUrl();
+                if (remoteBase) {
+                  resolvedUrl = `${remoteBase}${resolvedUrl}`;
+                } else if (
+                  typeof window !== 'undefined' &&
+                  window.location.hostname !== 'localhost' &&
+                  window.location.hostname !== '127.0.0.1'
+                ) {
+                  resolvedUrl = `${window.location.origin}${resolvedUrl}`;
+                }
+              }
+              uploaded = {
+                mediaId: json.mediaId,
+                mediaUrl: resolvedUrl,
+                mimeType: normalizePlayableMimeType(json.mimeType || cleanMime),
+              };
+            }
+          }
+        } catch {
+          // Handled below
+        }
+      }
+
+      if (!uploaded) {
+        if (uploadBlob.size > 10 * 1024 * 1024) {
+          throw new Error('Video is over 10 MB. Send a shorter clip under 10 MB so it plays on both Web and APK.');
+        }
+        throw new Error('Could not upload media to cloud. Check your connection.');
       }
 
       const msgId = crypto.randomUUID();
@@ -1144,13 +1238,14 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     }
 
     const fallbackMime = isVideo ? 'video/mp4' : 'image/jpeg';
+    const normalizedMime = normalizePlayableMimeType(file.type || fallbackMime);
     setMediaError(null);
     setUploadingMedia(true);
     try {
       await handleSendCameraMedia({
         kind: isVideo ? 'video' : 'photo',
         blob: file,
-        mimeType: file.type || fallbackMime,
+        mimeType: normalizedMime,
         caption: '',
         vanish: vanishMode,
       });
@@ -1509,9 +1604,15 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
 
   if (restoringChannel) {
     return (
-      <div className="h-full min-h-0 bg-black text-white flex flex-col items-center justify-center p-6 space-y-3">
-        <Loader2 className="w-7 h-7 text-indigo-400 animate-spin" />
-        <p className="text-xs text-slate-400">Opening your saved group chat...</p>
+      <div className="h-full min-h-0 relative overflow-hidden bg-[#040712] text-white flex flex-col items-center justify-center p-6">
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_22%_18%,rgba(56,189,248,0.22),transparent_48%),radial-gradient(circle_at_80%_78%,rgba(99,102,241,0.24),transparent_52%)]"
+        />
+        <div className="relative z-10 liquid-glass rounded-[28px] px-7 py-6 flex flex-col items-center gap-3 text-center">
+          <Loader2 className="w-7 h-7 text-sky-300 animate-spin" />
+          <p className="text-xs font-medium text-slate-200">Opening your saved group chat...</p>
+        </div>
       </div>
     );
   }
@@ -1522,10 +1623,15 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     const canJoin = joinNickname.trim().length >= 1 && normalizedInput.length >= 2 && !joiningChannel;
 
     return (
-      <div className="h-full min-h-0 bg-black text-white flex flex-col items-center justify-center p-4 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(1rem,env(safe-area-inset-bottom))] relative overflow-y-auto">
+      <div className="h-full min-h-0 relative overflow-y-auto bg-[#040712] text-white flex flex-col items-center justify-center p-4 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(1rem,env(safe-area-inset-bottom))]">
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed inset-0 bg-[radial-gradient(circle_at_18%_14%,rgba(56,189,248,0.26),transparent_44%),radial-gradient(circle_at_85%_25%,rgba(129,140,248,0.22),transparent_45%),radial-gradient(circle_at_50%_92%,rgba(14,165,233,0.18),transparent_50%)]"
+        />
+
         <button
           onClick={onExitToLudo}
-          className="absolute top-[max(1rem,env(safe-area-inset-top))] left-4 px-3.5 h-9 rounded-xl bg-white/10 hover:bg-white/15 flex items-center gap-2 text-xs font-semibold"
+          className="absolute top-[max(1rem,env(safe-area-inset-top))] left-4 z-10 px-4 h-10 rounded-full liquid-glass-pill hover:bg-white/[0.18] flex items-center gap-2 text-xs font-semibold text-white whitespace-nowrap transition active:scale-95"
         >
           <ArrowLeft className="w-4 h-4" />
           <span>Back to Ludo</span>
@@ -1534,13 +1640,13 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
         <button
           type="button"
           onClick={toggleVersityMode}
-          className={`absolute top-[max(1rem,env(safe-area-inset-top))] right-4 px-3.5 h-9 rounded-xl border flex items-center gap-1.5 text-xs font-semibold transition ${
+          className={`absolute top-[max(1rem,env(safe-area-inset-top))] right-4 z-10 px-4 h-10 rounded-full flex items-center gap-1.5 text-xs font-semibold whitespace-nowrap transition active:scale-95 ${
             versityMode
-              ? 'bg-emerald-500/20 border-emerald-400/45 text-emerald-300'
-              : 'bg-white/10 hover:bg-white/15 border-white/10 text-slate-300'
+              ? 'bg-emerald-400/25 border border-emerald-300/50 backdrop-blur-xl text-emerald-200 shadow-[inset_0_1px_0_rgba(255,255,255,0.35),0_6px_20px_rgba(16,185,129,0.25)]'
+              : 'liquid-glass-pill text-slate-200 hover:bg-white/[0.18]'
           }`}
         >
-          <GraduationCap className="w-4 h-4" />
+          <GraduationCap className="w-4 h-4 shrink-0" />
           <span>Versity Mode: {versityMode ? 'ON' : 'OFF'}</span>
         </button>
 
@@ -1549,27 +1655,27 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
             e.preventDefault();
             void handleJoinChannel(roomCodeInput);
           }}
-          className="w-full max-w-sm rounded-3xl bg-[#0d0d0d] border border-white/15 p-5 shadow-2xl space-y-4 mt-10"
+          className="relative z-10 w-full max-w-sm rounded-[30px] liquid-glass-modal p-5 space-y-4 mt-12"
         >
           <div className="flex items-center gap-3 min-w-0">
-            <div className="w-11 h-11 rounded-2xl bg-indigo-500/20 border border-indigo-400/30 flex items-center justify-center shrink-0">
-              <Users className="w-5 h-5 text-indigo-300" />
+            <div className="w-11 h-11 rounded-2xl liquid-glass-pill flex items-center justify-center shrink-0 text-sky-300">
+              <Users className="w-5 h-5" />
             </div>
             <div className="min-w-0">
-              <h1 className="font-display font-bold text-lg truncate">Join Group Chat</h1>
-              <p className="text-xs text-slate-400 truncate">
-                Nickname only · Saved in cloud (max {MAX_CHANNEL_MEMBERS} people)
+              <h1 className="font-display font-bold text-lg text-white truncate">Join Group Chat</h1>
+              <p className="text-xs text-slate-300/80 truncate">
+                Nickname only · Cloud room (max {MAX_CHANNEL_MEMBERS} people)
               </p>
             </div>
           </div>
 
           {joinError && (
-            <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/35 text-xs text-rose-200 flex items-start justify-between gap-2">
+            <div className="p-3 rounded-2xl bg-rose-500/20 backdrop-blur-xl border border-rose-400/40 text-xs text-rose-100 flex items-start justify-between gap-2">
               <span>{joinError}</span>
               <button
                 type="button"
                 onClick={() => setJoinError(null)}
-                className="text-rose-300 hover:text-white shrink-0"
+                className="text-rose-200 hover:text-white shrink-0"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1578,7 +1684,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
 
           <div className="space-y-3">
             <div>
-              <label className="block text-xs text-slate-400 mb-1.5">Your Nickname</label>
+              <label className="block text-xs font-medium text-slate-300 mb-1.5">Your Nickname</label>
               <input
                 value={joinNickname}
                 onChange={(e) => {
@@ -1587,20 +1693,20 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                 }}
                 maxLength={24}
                 placeholder="Enter your nickname"
-                className="w-full h-11 px-3.5 rounded-xl bg-black/50 border border-white/15 text-sm text-white focus:outline-none focus:border-indigo-400"
+                className="w-full h-11 px-4 rounded-2xl bg-white/[0.08] border border-white/20 text-sm text-white placeholder:text-slate-400 focus:outline-none focus:border-sky-300/70 focus:bg-white/[0.12] transition"
               />
             </div>
 
             <div>
               <div className="flex items-center justify-between mb-1.5">
-                <label className="text-xs text-slate-400">Channel Code</label>
+                <label className="text-xs font-medium text-slate-300">Channel Code</label>
                 <button
                   type="button"
                   onClick={() => {
                     setJoinError(null);
                     setRoomCodeInput(Math.random().toString(36).substring(2, 8).toUpperCase());
                   }}
-                  className="text-[11px] text-indigo-400 hover:text-indigo-300 font-semibold"
+                  className="text-[11px] text-sky-300 hover:text-sky-200 font-semibold"
                 >
                   Create New Code
                 </button>
@@ -1613,7 +1719,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                 }}
                 maxLength={20}
                 placeholder="e.g. STAR24"
-                className="w-full h-11 px-4 rounded-xl bg-black/50 border border-white/15 font-mono-num text-center text-lg tracking-widest uppercase text-white focus:outline-none focus:border-indigo-400"
+                className="w-full h-11 px-4 rounded-2xl bg-white/[0.08] border border-white/20 font-mono-num text-center text-lg tracking-widest uppercase text-white placeholder:text-slate-400 focus:outline-none focus:border-sky-300/70 focus:bg-white/[0.12] transition"
               />
             </div>
           </div>
@@ -1621,7 +1727,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
           <button
             type="submit"
             disabled={!canJoin}
-            className="w-full h-11 rounded-xl bg-indigo-500 hover:bg-indigo-600 disabled:opacity-45 font-display font-bold text-sm shadow-lg transition flex items-center justify-center gap-2"
+            className="w-full h-12 rounded-2xl bg-gradient-to-b from-sky-400 to-blue-600 hover:from-sky-300 hover:to-blue-500 disabled:opacity-45 font-display font-bold text-sm text-white shadow-[0_10px_28px_rgba(37,99,235,0.45),inset_0_1px_0_rgba(255,255,255,0.45)] transition active:scale-[0.98] flex items-center justify-center gap-2"
           >
             {joiningChannel ? (
               <Loader2 className="w-4 h-4 animate-spin" />
@@ -1632,24 +1738,24 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
           </button>
 
           {savedChannels.length > 0 && (
-            <div className="pt-3 border-t border-white/10 space-y-2">
-              <div className="flex items-center justify-between text-[11px] text-slate-400 font-semibold">
+            <div className="pt-3 border-t border-white/15 space-y-2">
+              <div className="flex items-center justify-between text-[11px] text-slate-300/80 font-semibold">
                 <span>Saved Channels</span>
                 <span>Max {MAX_CHANNEL_MEMBERS} people</span>
               </div>
-              <div className="space-y-1.5 max-h-36 overflow-y-auto no-scrollbar">
+              <div className="space-y-2 max-h-36 overflow-y-auto no-scrollbar">
                 {savedChannels.map((code) => {
                   const info = channelCounts[code];
                   return (
                     <div
                       key={code}
-                      className="flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl bg-white/[0.04] border border-white/10"
+                      className="flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-2xl liquid-glass"
                     >
                       <div className="min-w-0">
                         <div className="font-mono-num text-xs font-bold text-white truncate">
                           {code}
                         </div>
-                        <div className="text-[11px] text-slate-400">
+                        <div className="text-[11px] text-slate-300/80">
                           {info
                             ? `${info.memberCount}/${info.maxMembers} members${
                                 info.isFull ? ' · Full' : ''
@@ -1668,7 +1774,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                               `Guest ${effectiveGuestId.slice(-3).toUpperCase()}`;
                             void handleJoinChannel(code, fallback);
                           }}
-                          className="px-3 h-8 rounded-lg bg-indigo-500/25 hover:bg-indigo-500/40 disabled:opacity-40 text-xs font-semibold text-indigo-200 transition"
+                          className="px-3.5 h-9 rounded-full liquid-glass-pill hover:bg-sky-400/25 disabled:opacity-40 text-xs font-semibold text-sky-200 transition"
                         >
                           {info?.isFull ? 'Full' : 'Open'}
                         </button>
@@ -1677,7 +1783,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                           onClick={() => void handleLeaveChannel(code)}
                           title="Leave Channel"
                           aria-label={`Leave channel ${code}`}
-                          className="w-8 h-8 rounded-lg bg-rose-500/15 hover:bg-rose-500/30 text-rose-300 flex items-center justify-center transition"
+                          className="w-9 h-9 rounded-full bg-rose-500/20 border border-rose-400/35 hover:bg-rose-500/35 text-rose-200 flex items-center justify-center transition"
                         >
                           <LogOut className="w-3.5 h-3.5" />
                         </button>
@@ -1696,25 +1802,37 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
   return (
     <div
       ref={chatContainerRef}
-      className="fixed inset-x-0 top-0 h-[100dvh] md:static md:inset-auto md:h-full min-h-0 flex flex-col bg-black text-white pt-[env(safe-area-inset-top)] overflow-hidden overscroll-none transition-colors duration-300"
+      className={`fixed inset-x-0 top-0 h-[100dvh] md:static md:inset-auto md:h-full min-h-0 flex flex-col text-white pt-[env(safe-area-inset-top)] overflow-hidden overscroll-none transition-colors duration-300 ${
+        vanishMode ? 'bg-[#090416]' : 'bg-[#040712]'
+      }`}
     >
-      {/* Clean Single-Row Chat Header */}
+      {/* Ambient iOS Depth Backdrop for Liquid Glass Refraction */}
+      <div
+        aria-hidden="true"
+        className={`pointer-events-none fixed inset-0 transition-opacity duration-500 ${
+          vanishMode
+            ? 'bg-[radial-gradient(circle_at_18%_16%,rgba(167,139,250,0.22),transparent_44%),radial-gradient(circle_at_84%_24%,rgba(192,132,252,0.18),transparent_42%),radial-gradient(circle_at_50%_88%,rgba(109,40,217,0.24),transparent_54%)]'
+            : 'bg-[radial-gradient(circle_at_16%_14%,rgba(56,189,248,0.22),transparent_44%),radial-gradient(circle_at_85%_26%,rgba(99,102,241,0.22),transparent_46%),radial-gradient(circle_at_45%_88%,rgba(14,165,233,0.18),transparent_52%)]'
+        }`}
+      />
+
+      {/* Locked iPhone Liquid Glass Single-Row Header */}
       <header
-        className={`shrink-0 relative z-20 h-14 flex items-center justify-between gap-2 px-3 border-b ${
-          vanishMode ? 'bg-black border-violet-500/35' : 'bg-black border-white/10'
+        className={`shrink-0 relative z-20 h-14 flex items-center justify-between gap-2 px-3 border-b liquid-glass-bar ${
+          vanishMode ? 'border-violet-300/20' : 'border-white/15'
         }`}
       >
         <div className="flex items-center gap-2.5 min-w-0 flex-1">
           <button
             onClick={onExitToLudo}
             aria-label="Back to Ludo"
-            className="w-9 h-9 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] flex items-center justify-center shrink-0 transition"
+            className="w-10 h-10 rounded-full liquid-glass-pill hover:bg-white/[0.18] flex items-center justify-center shrink-0 transition active:scale-95"
           >
             <ArrowLeft className="w-4 h-4" />
           </button>
 
           <div className="relative shrink-0">
-            <div className="w-9 h-9 rounded-full bg-indigo-500/20 border border-indigo-400/35 flex items-center justify-center font-display font-bold text-xs text-indigo-200">
+            <div className="w-10 h-10 rounded-full liquid-glass-pill flex items-center justify-center font-display font-bold text-xs text-sky-100">
               {partners.length >= 2 ? (
                 <Users className="w-4 h-4" />
               ) : primaryPartner ? (
@@ -1724,7 +1842,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
               )}
             </div>
             <span
-              className={`absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full border-2 border-black ${
+              className={`absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full border-2 border-[#080d1a] ${
                 partners.length >= 2
                   ? partners.some((p) => p.online)
                     ? 'bg-emerald-400'
@@ -1748,20 +1866,20 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                 ? primaryPartner.guestName
                 : `Channel ${roomCode}`}
             </div>
-            <div className="text-[11px] text-slate-400 truncate flex items-center gap-1.5 leading-tight mt-0.5">
+            <div className="text-[11px] text-slate-300/80 truncate flex items-center gap-1.5 leading-tight mt-0.5">
               <span
                 className={
                   partners.length >= 2
                     ? onlineCount > 1
-                      ? 'text-emerald-400'
-                      : 'text-slate-400'
+                      ? 'text-emerald-300 font-medium'
+                      : 'text-slate-300/80'
                     : primaryPartner
                     ? primaryPartner.online
-                      ? 'text-emerald-400'
-                      : 'text-slate-400'
+                      ? 'text-emerald-300 font-medium'
+                      : 'text-slate-300/80'
                     : connected
-                    ? 'text-emerald-400'
-                    : 'text-slate-400'
+                    ? 'text-emerald-300 font-medium'
+                    : 'text-slate-300/80'
                 }
               >
                 {partners.length >= 2
@@ -1784,7 +1902,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                   setRoomCode('');
                   setJoinedRoom(false);
                 }}
-                className="font-mono-num text-slate-300 hover:text-indigo-300 transition truncate"
+                className="font-mono-num text-sky-200 hover:text-white transition truncate"
                 title="Switch or Join Channel"
               >
                 {roomCode}
@@ -1793,15 +1911,15 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
           </div>
         </div>
 
-        {/* Clean 3-Button Action Cluster */}
+        {/* Clean 3-Button Glass Action Cluster */}
         <div className="flex items-center gap-1.5 shrink-0">
           <button
             onClick={() => setShowVanishModal(true)}
             title="Vanish Mode & Timer"
-            className={`h-9 rounded-xl flex items-center justify-center gap-1 text-xs font-bold transition ${
+            className={`h-10 rounded-full flex items-center justify-center gap-1 text-xs font-bold transition active:scale-95 ${
               vanishMode
-                ? 'px-2.5 bg-violet-600 text-white'
-                : 'w-9 bg-white/[0.08] text-slate-300 hover:bg-white/[0.14]'
+                ? 'px-3 bg-violet-500/45 border border-violet-300/50 backdrop-blur-xl text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.35)]'
+                : 'w-10 liquid-glass-pill text-slate-200 hover:bg-white/[0.18]'
             }`}
           >
             <Ghost className="w-4 h-4" />
@@ -1816,10 +1934,10 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
             onClick={() => setShowNotifModal(true)}
             aria-label="Notifications"
             title="Notifications"
-            className={`w-9 h-9 rounded-xl flex items-center justify-center transition ${
+            className={`w-10 h-10 rounded-full flex items-center justify-center transition active:scale-95 ${
               notifEnabled
-                ? 'bg-emerald-500/20 text-emerald-300'
-                : 'bg-white/[0.08] text-slate-300 hover:bg-white/[0.14]'
+                ? 'bg-emerald-400/20 border border-emerald-300/40 backdrop-blur-xl text-emerald-200 shadow-[inset_0_1px_0_rgba(255,255,255,0.3)]'
+                : 'liquid-glass-pill text-slate-200 hover:bg-white/[0.18]'
             }`}
           >
             {notifEnabled ? <Bell className="w-4 h-4" /> : <BellOff className="w-4 h-4" />}
@@ -1833,17 +1951,17 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
             }}
             aria-label="Chat Settings"
             title="Settings, PIN, Delete & Channel"
-            className="w-9 h-9 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] text-slate-200 flex items-center justify-center transition"
+            className="w-10 h-10 rounded-full liquid-glass-pill hover:bg-white/[0.18] text-white flex items-center justify-center transition active:scale-95"
           >
             <Settings className="w-4 h-4" />
           </button>
         </div>
       </header>
 
-      {/* Clean Unboxed Group Members & Leave Strip */}
+      {/* Locked Frosted Online Members & Leave Strip */}
       <div
-        className={`shrink-0 relative z-20 px-3 py-2 border-b flex items-center justify-between gap-2 ${
-          vanishMode ? 'bg-[#060606] border-violet-500/25' : 'bg-[#060606] border-white/10'
+        className={`shrink-0 relative z-20 px-3 py-2 border-b liquid-glass-bar flex items-center justify-between gap-2 ${
+          vanishMode ? 'border-violet-300/20' : 'border-white/10'
         }`}
       >
         <div className="flex-1 min-w-0 flex items-center gap-3 overflow-x-auto no-scrollbar">
@@ -1867,7 +1985,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                   <span className="font-semibold text-white">
                     {isSelf ? `${guestName || 'You'} (You)` : m.guestName}
                   </span>
-                  <span className={m.online ? 'text-emerald-400' : 'text-slate-400'}>
+                  <span className={m.online ? 'text-emerald-300' : 'text-slate-300/75'}>
                     {m.online ? 'Online' : seenTs ? formatTime(seenTs) : 'Offline'}
                   </span>
                 </div>
@@ -1875,14 +1993,14 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
             })}
         </div>
 
-        <div className="shrink-0 flex items-center gap-2 pl-2 border-l border-white/10">
-          <span className="text-[11px] font-mono-num text-slate-400">
+        <div className="shrink-0 flex items-center gap-2 pl-2 border-l border-white/15">
+          <span className="text-[11px] font-mono-num text-slate-300">
             {members.length}/{MAX_CHANNEL_MEMBERS}
           </span>
           <button
             type="button"
             onClick={() => setShowLeaveModal(true)}
-            className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-[11px] font-semibold text-rose-300 whitespace-nowrap shrink-0 transition"
+            className="flex items-center gap-1 px-3 h-7 rounded-full bg-rose-500/25 border border-rose-400/35 hover:bg-rose-500/35 text-[11px] font-semibold text-rose-100 whitespace-nowrap shrink-0 transition"
           >
             <LogOut className="w-3 h-3" />
             <span>Leave</span>
@@ -1890,14 +2008,14 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
         </div>
       </div>
 
-      {/* Vanish Mode Active Banner */}
+      {/* Vanish Mode Active Glass Banner */}
       {vanishMode && (
         <button
           type="button"
           onClick={() => setShowVanishModal(true)}
-          className="shrink-0 relative z-20 w-full bg-violet-950/70 border-b border-violet-500/30 px-4 py-1.5 flex items-center justify-center gap-2 text-xs text-violet-200 hover:bg-violet-950/90 transition"
+          className="shrink-0 relative z-20 w-full bg-violet-500/20 backdrop-blur-xl border-b border-violet-300/25 px-4 py-1.5 flex items-center justify-center gap-2 text-xs text-violet-100 hover:bg-violet-500/30 transition"
         >
-          <EyeOff className="w-3.5 h-3.5 text-violet-300 shrink-0" />
+          <EyeOff className="w-3.5 h-3.5 text-violet-200 shrink-0" />
           <span>
             Vanish Mode ON ·{' '}
             {vanishTimerSec === 0
@@ -1910,37 +2028,39 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
       {/* Messages Feed (independently scrollable so header & keyboard stay locked) */}
       <main
         ref={messagesScrollRef}
-        className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain px-3.5 py-4 space-y-3 max-w-3xl w-full mx-auto"
+        className="relative z-10 flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain px-3.5 py-4 space-y-3 max-w-3xl w-full mx-auto"
       >
         {messages.length === 0 && (
-          <div className="h-full flex flex-col items-center justify-center text-center py-12 space-y-3">
-            <div className="w-14 h-14 rounded-2xl bg-white/5 border border-white/10 flex items-center justify-center">
-              <Lock className="w-6 h-6 text-indigo-300" />
+          <div className="h-full flex flex-col items-center justify-center text-center py-12">
+            <div className="liquid-glass rounded-[30px] p-6 max-w-xs w-full flex flex-col items-center space-y-3.5">
+              <div className="w-14 h-14 rounded-2xl liquid-glass-pill flex items-center justify-center">
+                <Lock className="w-6 h-6 text-sky-300" />
+              </div>
+              <div>
+                <p className="font-display font-bold text-base text-white">
+                  {vanishMode ? 'Vanish Chat Ready' : 'Cloud Room Ready'}
+                </p>
+                <p className="text-xs text-slate-300/85 mt-1">
+                  Share channel code <strong className="text-white font-mono-num">{roomCode}</strong>{' '}
+                  (up to {MAX_CHANNEL_MEMBERS} people). Messages stay saved in cloud.
+                </p>
+              </div>
+              <button
+                onClick={() => {
+                  void navigator.clipboard?.writeText(roomCode);
+                  setCopiedCode(true);
+                  setTimeout(() => setCopiedCode(false), 1800);
+                }}
+                className="px-4 h-10 rounded-full liquid-glass-pill hover:bg-white/[0.18] text-xs font-semibold flex items-center gap-2 transition active:scale-95"
+              >
+                {copiedCode ? (
+                  <Check className="w-3.5 h-3.5 text-emerald-300" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5 text-sky-200" />
+                )}
+                <span>{copiedCode ? 'Code Copied' : `Copy Code: ${roomCode}`}</span>
+              </button>
             </div>
-            <div>
-              <p className="font-display font-bold text-base">
-                {vanishMode ? 'Vanish Chat Ready' : 'Cloud Room Ready'}
-              </p>
-              <p className="text-xs text-slate-400 mt-1 max-w-xs">
-                Share channel code <strong className="text-white font-mono-num">{roomCode}</strong>{' '}
-                (up to {MAX_CHANNEL_MEMBERS} people). Messages stay saved in cloud.
-              </p>
-            </div>
-            <button
-              onClick={() => {
-                void navigator.clipboard?.writeText(roomCode);
-                setCopiedCode(true);
-                setTimeout(() => setCopiedCode(false), 1800);
-              }}
-              className="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-semibold flex items-center gap-2"
-            >
-              {copiedCode ? (
-                <Check className="w-3.5 h-3.5 text-emerald-400" />
-              ) : (
-                <Copy className="w-3.5 h-3.5" />
-              )}
-              <span>{copiedCode ? 'Code Copied' : `Copy Code: ${roomCode}`}</span>
-            </button>
           </div>
         )}
 
@@ -1968,7 +2088,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
             }
             if (tr.lockedAxis === 'x' && tr.currentX >= 44) {
               setReplyingTo(tr.msg);
-              window.setTimeout(() => messageInputRef.current?.focus(), 40);
+              window.setTimeout(() => messageInputRef.current?.focus({ preventScroll: true }), 40);
             }
             swipeTrackerRef.current = null;
             setSwipeOffset(null);
@@ -1989,10 +2109,10 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                   scrollToMessage(m.replyTo!.id);
                 }
               }}
-              className={`mb-1.5 px-2.5 py-1.5 rounded-xl border-l-2 text-left cursor-pointer transition ${
+              className={`mb-1.5 px-2.5 py-1.5 rounded-xl border text-left cursor-pointer transition ${
                 isMe
-                  ? 'bg-black/25 border-white/75 text-white/90 hover:bg-black/35'
-                  : 'bg-white/[0.06] border-indigo-400 text-slate-200 hover:bg-white/[0.1]'
+                  ? 'bg-black/20 border-white/25 text-white/95 hover:bg-black/30'
+                  : 'bg-white/[0.08] border-white/15 text-slate-100 hover:bg-white/[0.14]'
               }`}
             >
               <div className="text-[10px] font-bold opacity-90 truncate">
@@ -2056,7 +2176,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
               onPointerUp={(e) => finishSwipe(e.pointerId, e.currentTarget)}
               onPointerCancel={(e) => finishSwipe(e.pointerId, e.currentTarget)}
               className={`relative touch-pan-y select-none rounded-2xl transition-colors duration-300 ${
-                isHighlighted ? 'bg-indigo-500/20 ring-1 ring-indigo-400/60 px-1.5 py-1 -mx-1.5' : ''
+                isHighlighted ? 'bg-sky-400/20 ring-1 ring-sky-300/60 px-1.5 py-1 -mx-1.5' : ''
               }`}
             >
               {/* Left Reply Icon Reveal During Right Swipe */}
@@ -2071,8 +2191,8 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                   <div
                     className={`w-8 h-8 rounded-full flex items-center justify-center transition-colors ${
                       swipeReady
-                        ? 'bg-indigo-500 text-white shadow-lg shadow-indigo-500/30'
-                        : 'bg-white/15 text-slate-300'
+                        ? 'bg-sky-500 text-white shadow-lg shadow-sky-500/35'
+                        : 'liquid-glass-pill text-slate-200'
                     }`}
                   >
                     <Reply className="w-4 h-4" />
@@ -2087,8 +2207,8 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                 }}
                 className={`flex flex-col ${isMe ? 'items-end' : 'items-start'}`}
               >
-                <div className="flex items-center gap-1.5 text-[10px] text-slate-400 mb-1 px-1">
-                  <span className={isMe ? 'text-slate-300 font-semibold' : `${accent.name} font-semibold`}>
+                <div className="flex items-center gap-1.5 text-[10px] text-slate-300/75 mb-1 px-1.5">
+                  <span className={isMe ? 'text-slate-200 font-semibold' : `${accent.name} font-semibold`}>
                     {isMe ? 'You' : m.senderName}
                   </span>
                   <span>·</span>
@@ -2105,14 +2225,14 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
 
                 {m.type === 'text' ? (
                   <div
-                    className={`max-w-[80%] px-3.5 py-2.5 rounded-2xl text-sm leading-relaxed break-words ${
+                    className={`max-w-[82%] px-3.5 py-2.5 text-sm leading-relaxed break-words ${
                       m.vanish
                         ? isMe
-                          ? 'bg-violet-600/80 border border-violet-400/50 border-dashed text-white'
-                          : 'bg-violet-950/90 border border-violet-500/40 border-dashed text-violet-100'
+                          ? 'rounded-[22px] rounded-br-[6px] liquid-bubble-vanish-me text-white'
+                          : 'rounded-[22px] rounded-bl-[6px] liquid-bubble-vanish-them text-violet-100'
                         : isMe
-                        ? 'bg-indigo-600 text-white'
-                        : `bg-[#141414] border ${accent.border} text-slate-100`
+                        ? 'rounded-[22px] rounded-br-[6px] liquid-bubble-me text-white'
+                        : 'rounded-[22px] rounded-bl-[6px] liquid-bubble-them text-white'
                     }`}
                   >
                     {quotedReplyBlock}
@@ -2122,7 +2242,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                   /* Tap-to-view Vanish Snap Card */
                   <button
                     onClick={() => handleOpenSnap(m)}
-                    className="px-4 py-3 rounded-2xl bg-gradient-to-r from-violet-600 to-fuchsia-600 border border-violet-300/40 text-white flex flex-col items-stretch gap-1.5 shadow-lg active:scale-95 transition max-w-[82%]"
+                    className="px-4 py-3 rounded-[22px] rounded-bl-[6px] liquid-bubble-vanish-me text-white flex flex-col items-stretch gap-1.5 active:scale-95 transition max-w-[82%]"
                   >
                     {quotedReplyBlock}
                     <div className="flex items-center gap-2.5">
@@ -2148,25 +2268,31 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                     </div>
                   </button>
                 ) : m.type === 'voice' ? (
-                  /* Voice Message Bubble */
+                  /* Voice Message Liquid Bubble */
                   <div
-                    className={`px-3 py-2.5 rounded-2xl border shadow-md flex flex-col gap-1.5 max-w-[85%] ${
+                    className={`px-3.5 py-2.5 flex flex-col gap-1.5 max-w-[85%] ${
                       m.vanish
-                        ? 'bg-violet-950/90 border-violet-400/50 border-dashed'
+                        ? isMe
+                          ? 'rounded-[22px] rounded-br-[6px] liquid-bubble-vanish-me text-white'
+                          : 'rounded-[22px] rounded-bl-[6px] liquid-bubble-vanish-them text-white'
                         : isMe
-                        ? 'bg-indigo-600/90 border-indigo-400/40'
-                        : 'bg-[#141414] border-white/15'
+                        ? 'rounded-[22px] rounded-br-[6px] liquid-bubble-me text-white'
+                        : 'rounded-[22px] rounded-bl-[6px] liquid-bubble-them text-white'
                     }`}
                   >
                     {quotedReplyBlock}
                     <div className="flex items-center gap-2.5">
-                      <div className="w-8 h-8 rounded-full bg-white/15 flex items-center justify-center shrink-0">
+                      <div className="w-8 h-8 rounded-full bg-white/20 border border-white/25 flex items-center justify-center shrink-0">
                         <Mic className="w-4 h-4 text-emerald-300" />
                       </div>
                       <div className="min-w-0 flex flex-col gap-1">
-                        <CloudAudio mediaUrl={m.mediaUrl} className="h-8 w-44 sm:w-52" />
+                        <CloudAudio
+                          mediaUrl={m.mediaUrl}
+                          mimeType={m.mimeType}
+                          className="h-8 w-44 sm:w-52"
+                        />
                         {typeof m.durationSec === 'number' && (
-                          <span className="text-[10px] font-mono-num text-white/75">
+                          <span className="text-[10px] font-mono-num text-white/80">
                             Voice · {Math.floor(m.durationSec / 60)}:
                             {String(m.durationSec % 60).padStart(2, '0')}
                           </span>
@@ -2175,41 +2301,47 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                     </div>
                   </div>
                 ) : (
-                  /* Standard Photo / Video Bubble */
+                  /* Standard Photo / Video Liquid Glass Bubble */
                   <div
                     onClick={() => handleOpenSnap(m)}
-                    className="max-w-[72%] rounded-2xl overflow-hidden bg-black/50 border border-white/15 cursor-pointer shadow-lg"
+                    className={`max-w-[74%] rounded-[22px] overflow-hidden liquid-glass cursor-pointer active:scale-[0.98] transition ${
+                      isMe ? 'rounded-br-[6px]' : 'rounded-bl-[6px]'
+                    }`}
                   >
-                    {quotedReplyBlock && <div className="px-2 pt-2">{quotedReplyBlock}</div>}
+                    {quotedReplyBlock && <div className="px-2.5 pt-2.5">{quotedReplyBlock}</div>}
                     {m.type === 'photo' ? (
                       <CloudPhoto
                         mediaUrl={m.mediaUrl}
+                        mimeType={m.mimeType}
                         alt={m.caption || 'Photo snap'}
                         className="max-h-72 w-full object-cover"
                       />
                     ) : (
-                      <div className="relative min-h-[120px] min-w-[180px] bg-zinc-900">
+                      <div className="relative min-h-[120px] min-w-[180px] bg-black/40">
                         <CloudVideo
                           mediaUrl={m.mediaUrl}
+                          mimeType={m.mimeType}
                           muted
                           className="max-h-72 w-full object-cover"
                         />
-                        <div className="absolute inset-0 bg-black/30 flex items-center justify-center">
-                          <div className="px-3 py-1.5 rounded-full bg-black/75 text-xs font-bold flex items-center gap-1.5">
-                            <Video className="w-3.5 h-3.5 text-rose-400" />
+                        <div className="absolute inset-0 bg-black/25 flex items-center justify-center">
+                          <div className="px-3.5 py-2 rounded-full liquid-glass-pill text-xs font-bold text-white flex items-center gap-1.5">
+                            <Video className="w-3.5 h-3.5 text-sky-300" />
                             <span>Tap to play {m.durationSec ? `(${m.durationSec}s)` : ''}</span>
                           </div>
                         </div>
                       </div>
                     )}
                     {m.caption && (
-                      <div className="px-3 py-2 text-xs text-white/90 bg-black/40">{m.caption}</div>
+                      <div className="px-3.5 py-2 text-xs text-white/95 bg-white/[0.06] backdrop-blur-md border-t border-white/15">
+                        {m.caption}
+                      </div>
                     )}
                   </div>
                 )}
 
                 {isMe && (
-                  <div className="text-[10px] text-slate-400 mt-0.5 px-1 flex items-center gap-1">
+                  <div className="text-[10px] text-slate-300/75 mt-1 px-1.5 flex items-center gap-1">
                     <Eye className="w-2.5 h-2.5" />
                     <span>
                       {isSeenByOther
@@ -2226,7 +2358,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
         })}
 
         {typingNames.length > 0 && (
-          <div className="text-xs text-indigo-300 italic px-1">
+          <div className="inline-flex items-center px-3 py-1 rounded-full liquid-glass-pill text-xs text-sky-200 italic">
             {typingNames.length === 1
               ? `${typingNames[0]} is typing...`
               : `${typingNames.join(' & ')} are typing...`}
@@ -2237,9 +2369,9 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
 
       {/* Media Upload / Voice Error Banner */}
       {mediaError && (
-        <div className="shrink-0 px-3 py-2 bg-rose-600/90 text-white text-xs flex items-center justify-between gap-2">
+        <div className="shrink-0 relative z-20 mx-3 mb-1.5 px-3.5 py-2 rounded-2xl bg-rose-500/85 backdrop-blur-xl border border-rose-300/40 text-white text-xs flex items-center justify-between gap-2 shadow-lg">
           <span>{mediaError}</span>
-          <button type="button" onClick={() => setMediaError(null)} className="shrink-0">
+          <button type="button" onClick={() => setMediaError(null)} className="shrink-0 p-1">
             <X className="w-4 h-4" />
           </button>
         </div>
@@ -2254,134 +2386,143 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
         className="hidden"
       />
 
-      {/* Replying-To Banner Locked Above Composer */}
+      {/* Replying-To Frosted Banner Locked Above Composer */}
       {replyingTo && (
-        <div
-          className={`shrink-0 relative z-20 px-3 py-2 border-t flex items-center justify-between gap-2.5 max-w-3xl w-full mx-auto ${
-            vanishMode ? 'bg-[#0a0712] border-violet-500/35' : 'bg-[#0b0e17] border-white/10'
-          }`}
-        >
-          <div className="min-w-0 flex-1 border-l-2 border-indigo-400 pl-2.5">
-            <div className="flex items-center gap-1 text-[11px] font-bold text-indigo-300 truncate">
-              <Reply className="w-3 h-3 shrink-0" />
-              <span>
-                Replying to {replyingTo.senderId === effectiveGuestId ? 'You' : replyingTo.senderName}
-              </span>
+        <div className="shrink-0 relative z-20 px-3 pt-1 max-w-3xl w-full mx-auto">
+          <div className="px-3.5 py-2 rounded-2xl liquid-glass flex items-center justify-between gap-2.5">
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1 text-[11px] font-bold text-sky-300 truncate">
+                <Reply className="w-3 h-3 shrink-0" />
+                <span>
+                  Replying to {replyingTo.senderId === effectiveGuestId ? 'You' : replyingTo.senderName}
+                </span>
+              </div>
+              <div className="text-xs text-slate-200 truncate">{formatReplyPreview(replyingTo)}</div>
             </div>
-            <div className="text-xs text-slate-300 truncate">{formatReplyPreview(replyingTo)}</div>
+            <button
+              type="button"
+              onPointerDown={(e) => e.preventDefault()}
+              onClick={() => setReplyingTo(null)}
+              aria-label="Cancel reply"
+              className="w-9 h-9 rounded-full liquid-glass-pill hover:bg-white/20 text-slate-200 flex items-center justify-center shrink-0 transition"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={() => setReplyingTo(null)}
-            aria-label="Cancel reply"
-            className="w-7 h-7 rounded-full bg-white/10 hover:bg-white/20 text-slate-300 flex items-center justify-center shrink-0 transition"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
         </div>
       )}
 
-      {/* Bottom Chat Composer: Camera, Gallery Pic/Video, Text, Voice Mic (locked to bottom above keyboard) */}
-      {isRecordingVoice ? (
-        <div
-          className={`shrink-0 relative z-20 p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] border-t flex items-center justify-between gap-2 max-w-3xl w-full mx-auto ${
-            vanishMode ? 'bg-black border-violet-500/35' : 'bg-black border-white/10'
-          }`}
-        >
-          <button
-            type="button"
-            onClick={() => stopVoiceRecording(false)}
-            aria-label="Cancel voice recording"
-            className="w-10 h-10 rounded-full bg-white/10 hover:bg-rose-500/30 text-rose-300 flex items-center justify-center shrink-0"
+      {/* Floating iPhone Liquid Glass Bottom Composer (keyboard-locked on Send) */}
+      <footer className="shrink-0 relative z-20 px-2.5 pt-1.5 pb-[max(0.625rem,env(safe-area-inset-bottom))] max-w-3xl w-full mx-auto">
+        {isRecordingVoice ? (
+          <div
+            className={`p-1.5 rounded-[28px] liquid-glass-bar border flex items-center justify-between gap-2 ${
+              vanishMode ? 'border-violet-300/30' : 'border-white/20'
+            }`}
           >
-            <X className="w-5 h-5" />
-          </button>
-
-          <div className="flex-1 flex items-center justify-center gap-2.5 px-3 py-2 rounded-2xl bg-rose-500/15 border border-rose-500/35">
-            <span className="w-2.5 h-2.5 rounded-full bg-rose-500 animate-pulse" />
-            <span className="text-xs font-semibold text-rose-200">Recording voice</span>
-            <span className="font-mono-num text-xs font-bold text-white">
-              {Math.floor(voiceSeconds / 60)}:{String(voiceSeconds % 60).padStart(2, '0')}
-            </span>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => stopVoiceRecording(true)}
-            aria-label="Send voice message"
-            className="w-10 h-10 rounded-full bg-emerald-500 hover:bg-emerald-400 text-slate-950 flex items-center justify-center shrink-0 shadow-md active:scale-95 transition"
-          >
-            <Send className="w-4 h-4" />
-          </button>
-        </div>
-      ) : (
-        <form
-          onSubmit={(e) => void sendTextMessage(e)}
-          className={`shrink-0 relative z-20 p-2.5 pb-[max(0.625rem,env(safe-area-inset-bottom))] border-t flex items-center gap-1.5 max-w-3xl w-full mx-auto ${
-            vanishMode ? 'bg-black border-violet-500/35' : 'bg-black border-white/10'
-          }`}
-        >
-          <button
-            type="button"
-            disabled={uploadingMedia}
-            onClick={() => setShowCamera(true)}
-            aria-label="Open Camera for Photo or Video"
-            title="Camera (Photo / Video)"
-            className="w-10 h-10 rounded-full bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-black flex items-center justify-center shrink-0 shadow-md active:scale-95 transition"
-          >
-            <Camera className="w-4 h-4" />
-          </button>
-
-          <button
-            type="button"
-            disabled={uploadingMedia}
-            onClick={openGalleryPicker}
-            aria-label="Send Picture or Video from Gallery"
-            title="Send Pic / Video"
-            className="w-10 h-10 rounded-full bg-sky-500/20 hover:bg-sky-500/35 border border-sky-400/35 disabled:opacity-50 text-sky-300 flex items-center justify-center shrink-0 active:scale-95 transition"
-          >
-            {uploadingMedia ? (
-              <Loader2 className="w-4 h-4 animate-spin" />
-            ) : (
-              <ImageIcon className="w-4 h-4" />
-            )}
-          </button>
-
-          <input
-            ref={messageInputRef}
-            value={textInput}
-            onChange={(e) => handleTyping(e.target.value)}
-            onFocus={() => {
-              window.setTimeout(() => {
-                messagesEndRef.current?.scrollIntoView({ block: 'end' });
-              }, 120);
-            }}
-            placeholder={vanishMode ? 'Vanishing message...' : 'Message...'}
-            className="flex-1 min-w-0 h-10 px-3.5 rounded-2xl bg-black/35 border border-white/10 text-sm text-white placeholder:text-slate-400 focus:outline-none focus:border-indigo-400"
-          />
-
-          {textInput.trim() ? (
             <button
-              type="submit"
-              aria-label="Send Message"
-              className="w-10 h-10 rounded-full bg-indigo-500 hover:bg-indigo-600 text-white flex items-center justify-center shrink-0 transition"
+              type="button"
+              onClick={() => stopVoiceRecording(false)}
+              aria-label="Cancel voice recording"
+              className="w-10 h-10 rounded-full liquid-glass-pill hover:bg-rose-500/30 text-rose-200 flex items-center justify-center shrink-0 transition"
+            >
+              <X className="w-5 h-5" />
+            </button>
+
+            <div className="flex-1 flex items-center justify-center gap-2.5 h-10 px-3 rounded-full bg-rose-500/20 border border-rose-400/35">
+              <span className="w-2.5 h-2.5 rounded-full bg-rose-400" />
+              <span className="text-xs font-semibold text-rose-100">Recording voice</span>
+              <span className="font-mono-num text-xs font-bold text-white">
+                {Math.floor(voiceSeconds / 60)}:{String(voiceSeconds % 60).padStart(2, '0')}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => stopVoiceRecording(true)}
+              aria-label="Send voice message"
+              className="w-10 h-10 rounded-full bg-gradient-to-b from-emerald-400 to-emerald-600 text-slate-950 flex items-center justify-center shrink-0 shadow-[0_6px_18px_rgba(16,185,129,0.45),inset_0_1px_0_rgba(255,255,255,0.45)] active:scale-95 transition"
             >
               <Send className="w-4 h-4" />
             </button>
-          ) : (
+          </div>
+        ) : (
+          <form
+            onSubmit={(e) => void sendTextMessage(e)}
+            className={`p-1.5 rounded-[28px] liquid-glass-bar border flex items-center gap-1.5 ${
+              vanishMode ? 'border-violet-300/30' : 'border-white/20'
+            }`}
+          >
             <button
               type="button"
               disabled={uploadingMedia}
-              onClick={() => void startVoiceRecording()}
-              aria-label="Record Voice Message"
-              title="Voice Message"
-              className="w-10 h-10 rounded-full bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 flex items-center justify-center shrink-0 shadow-md active:scale-95 transition"
+              onPointerDown={(e) => e.preventDefault()}
+              onClick={() => setShowCamera(true)}
+              aria-label="Open Camera for Photo or Video"
+              title="Camera (Photo / Video)"
+              className="w-10 h-10 rounded-full bg-gradient-to-b from-amber-300 to-amber-500 disabled:opacity-50 text-black flex items-center justify-center shrink-0 shadow-[0_4px_14px_rgba(245,158,11,0.38),inset_0_1px_0_rgba(255,255,255,0.55)] active:scale-95 transition"
             >
-              <Mic className="w-4 h-4" />
+              <Camera className="w-4 h-4" />
             </button>
-          )}
-        </form>
-      )}
+
+            <button
+              type="button"
+              disabled={uploadingMedia}
+              onPointerDown={(e) => e.preventDefault()}
+              onClick={openGalleryPicker}
+              aria-label="Send Picture or Video from Gallery"
+              title="Send Pic / Video"
+              className="w-10 h-10 rounded-full liquid-glass-pill hover:bg-sky-400/25 disabled:opacity-50 text-sky-200 flex items-center justify-center shrink-0 active:scale-95 transition"
+            >
+              {uploadingMedia ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <ImageIcon className="w-4 h-4" />
+              )}
+            </button>
+
+            <input
+              ref={messageInputRef}
+              value={textInput}
+              onChange={(e) => handleTyping(e.target.value)}
+              enterKeyHint="send"
+              onFocus={() => {
+                window.setTimeout(() => {
+                  const scroller = messagesScrollRef.current;
+                  if (scroller) scroller.scrollTop = scroller.scrollHeight;
+                }, 120);
+              }}
+              placeholder={vanishMode ? 'Vanishing message...' : 'Message...'}
+              className="flex-1 min-w-0 h-10 px-4 rounded-full bg-white/[0.08] border border-white/15 text-sm text-white placeholder:text-slate-300/70 focus:outline-none focus:border-sky-300/60 focus:bg-white/[0.12] transition"
+            />
+
+            {/* Single persistent non-stealing button keeps mobile soft keyboard locked on Send */}
+            <button
+              type="button"
+              tabIndex={-1}
+              disabled={!textInput.trim() && uploadingMedia}
+              onPointerDown={(e) => e.preventDefault()}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                if (textInput.trim()) {
+                  void sendTextMessage();
+                } else {
+                  void startVoiceRecording();
+                }
+              }}
+              aria-label={textInput.trim() ? 'Send Message' : 'Record Voice Message'}
+              title={textInput.trim() ? 'Send Message' : 'Voice Message'}
+              className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 active:scale-95 transition ${
+                textInput.trim()
+                  ? 'bg-gradient-to-b from-sky-400 to-blue-600 text-white shadow-[0_6px_18px_rgba(37,99,235,0.45),inset_0_1px_0_rgba(255,255,255,0.45)]'
+                  : 'bg-gradient-to-b from-emerald-400 to-emerald-600 disabled:opacity-50 text-slate-950 shadow-[0_6px_18px_rgba(16,185,129,0.38),inset_0_1px_0_rgba(255,255,255,0.45)]'
+              }`}
+            >
+              {textInput.trim() ? <Send className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+            </button>
+          </form>
+        )}
+      </footer>
 
       {/* Snapchat-style Camera Overlay */}
       {showCamera && (
@@ -2394,17 +2535,17 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
 
       {/* Fullscreen Snap Viewer */}
       {activeSnap && (
-        <div className="fixed inset-0 z-50 bg-black flex flex-col justify-between">
-          <div className="p-4 pt-[max(1rem,env(safe-area-inset-top))] flex items-center justify-between bg-gradient-to-b from-black/80 to-transparent z-10">
+        <div className="fixed inset-0 z-50 bg-black/95 backdrop-blur-2xl flex flex-col justify-between">
+          <div className="p-4 pt-[max(1rem,env(safe-area-inset-top))] flex items-center justify-between liquid-glass-bar border-b border-white/15 z-10">
             <div>
-              <div className="font-display font-bold text-sm">{activeSnap.senderName}</div>
+              <div className="font-display font-bold text-sm text-white">{activeSnap.senderName}</div>
               <div className="text-[11px] text-slate-300">
                 {activeSnap.vanish ? 'Vanishes after closing' : formatTime(activeSnap.createdAt)}
               </div>
             </div>
             <button
               onClick={handleCloseSnap}
-              className="w-11 h-11 rounded-full bg-white/15 text-white flex items-center justify-center"
+              className="w-11 h-11 rounded-full liquid-glass-pill text-white flex items-center justify-center hover:bg-white/20 transition"
             >
               <X className="w-5 h-5" />
             </button>
@@ -2414,30 +2555,37 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
             {activeSnap.type === 'photo' ? (
               <CloudPhoto
                 mediaUrl={activeSnap.mediaUrl}
+                mimeType={activeSnap.mimeType}
                 alt={activeSnap.caption || 'Snap'}
-                className="max-h-full max-w-full object-contain"
+                className="max-h-full max-w-full object-contain rounded-2xl"
               />
             ) : activeSnap.type === 'voice' ? (
-              <div className="w-full max-w-xs rounded-3xl bg-[#161b2c] border border-violet-400/40 p-6 flex flex-col items-center gap-4 text-center">
-                <div className="w-16 h-16 rounded-full bg-violet-600/30 border border-violet-400/50 flex items-center justify-center">
+              <div className="w-full max-w-xs rounded-[30px] liquid-glass-modal p-6 flex flex-col items-center gap-4 text-center">
+                <div className="w-16 h-16 rounded-full liquid-glass-pill flex items-center justify-center">
                   <Mic className="w-8 h-8 text-violet-300" />
                 </div>
                 <div className="text-sm font-bold text-white">Voice Message</div>
-                <CloudAudio mediaUrl={activeSnap.mediaUrl} autoPlay className="w-full" />
+                <CloudAudio
+                  mediaUrl={activeSnap.mediaUrl}
+                  mimeType={activeSnap.mimeType}
+                  autoPlay
+                  className="w-full"
+                />
               </div>
             ) : (
               <CloudVideo
                 mediaUrl={activeSnap.mediaUrl}
+                mimeType={activeSnap.mimeType}
                 autoPlay
                 controls
                 preload="auto"
-                className="max-h-full max-w-full object-contain"
+                className="max-h-full max-w-full object-contain rounded-2xl"
               />
             )}
           </div>
 
           {activeSnap.caption && (
-            <div className="p-4 pb-[max(1rem,env(safe-area-inset-bottom))] text-center bg-black/75 text-sm text-white">
+            <div className="p-4 pb-[max(1rem,env(safe-area-inset-bottom))] text-center liquid-glass-bar border-t border-white/15 text-sm text-white">
               {activeSnap.caption}
             </div>
           )}
@@ -2446,34 +2594,34 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
 
       {/* Vanish Mode & Timer Modal */}
       {showVanishModal && (
-        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-sm rounded-3xl bg-[#161124] border border-violet-500/35 p-5 space-y-4 shadow-2xl">
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-md flex items-center justify-center p-4">
+          <div className="w-full max-w-sm rounded-[30px] liquid-glass-modal border-violet-300/30 p-5 space-y-4">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
-                <Ghost className="w-5 h-5 text-violet-400" />
-                <h3 className="font-display font-bold text-lg">Vanish Mode &amp; Timer</h3>
+                <Ghost className="w-5 h-5 text-violet-300" />
+                <h3 className="font-display font-bold text-lg text-white">Vanish Mode &amp; Timer</h3>
               </div>
               <button
                 onClick={() => setShowVanishModal(false)}
-                className="w-9 h-9 rounded-full bg-white/10 flex items-center justify-center"
+                className="w-9 h-9 rounded-full liquid-glass-pill flex items-center justify-center text-white"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="flex items-center justify-between p-3 rounded-2xl bg-black/35 border border-white/10">
+            <div className="flex items-center justify-between p-3.5 rounded-2xl liquid-glass">
               <div>
-                <div className="text-sm font-semibold">Vanish Mode</div>
-                <div className="text-[11px] text-slate-400">
+                <div className="text-sm font-semibold text-white">Vanish Mode</div>
+                <div className="text-[11px] text-slate-300/80">
                   Auto-delete seen messages &amp; snaps
                 </div>
               </div>
               <button
                 onClick={() => applyVanishSettings(!vanishMode, vanishTimerSec)}
-                className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition ${
+                className={`px-4 h-9 rounded-full text-xs font-bold transition ${
                   vanishMode
-                    ? 'bg-violet-600 text-white shadow'
-                    : 'bg-white/10 text-slate-300'
+                    ? 'bg-gradient-to-b from-violet-400 to-violet-600 text-white shadow-[0_6px_16px_rgba(124,58,237,0.45)]'
+                    : 'liquid-glass-pill text-slate-200'
                 }`}
               >
                 {vanishMode ? 'ON' : 'OFF'}
@@ -2481,8 +2629,8 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
             </div>
 
             <div className="space-y-2">
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-300">
-                <Timer className="w-3.5 h-3.5 text-violet-400" />
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-200">
+                <Timer className="w-3.5 h-3.5 text-violet-300" />
                 <span>Disappear After Seen</span>
               </div>
               <div className="flex flex-wrap gap-2">
@@ -2501,10 +2649,10 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                       key={opt.val}
                       type="button"
                       onClick={() => applyVanishSettings(true, opt.val)}
-                      className={`h-10 flex-1 min-w-[68px] rounded-xl font-mono-num text-xs font-bold border transition ${
+                      className={`h-10 flex-1 min-w-[68px] rounded-2xl font-mono-num text-xs font-bold transition ${
                         selected
-                          ? 'bg-violet-600 border-violet-300 text-white'
-                          : 'bg-black/30 border-white/10 text-slate-300 hover:bg-white/10'
+                          ? 'bg-gradient-to-b from-violet-400 to-violet-600 border border-violet-200/50 text-white shadow-md'
+                          : 'liquid-glass text-slate-200 hover:bg-white/[0.14]'
                       }`}
                     >
                       {opt.label}
@@ -2516,7 +2664,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
 
             <button
               onClick={() => setShowVanishModal(false)}
-              className="w-full h-11 rounded-xl bg-white/10 hover:bg-white/15 font-display font-bold text-xs"
+              className="w-full h-11 rounded-2xl liquid-glass-pill hover:bg-white/[0.18] font-display font-bold text-xs text-white transition"
             >
               Done
             </button>
@@ -2526,16 +2674,16 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
 
       {/* Notification, Panel Bar & Vibration Settings Modal */}
       {showNotifModal && (
-        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-sm rounded-3xl bg-[#161b2c] border border-white/15 p-5 space-y-3.5 max-h-[88vh] overflow-y-auto">
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-md flex items-center justify-center p-4">
+          <div className="w-full max-w-sm rounded-[30px] liquid-glass-modal p-5 space-y-3.5 max-h-[88vh] overflow-y-auto no-scrollbar">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
-                <Bell className="w-5 h-5 text-emerald-400" />
-                <h3 className="font-display font-bold text-lg">Notifications &amp; Alerts</h3>
+                <Bell className="w-5 h-5 text-emerald-300" />
+                <h3 className="font-display font-bold text-lg text-white">Notifications &amp; Alerts</h3>
               </div>
               <button
                 onClick={() => setShowNotifModal(false)}
-                className="w-9 h-9 rounded-full bg-white/10 flex items-center justify-center"
+                className="w-9 h-9 rounded-full liquid-glass-pill flex items-center justify-center text-white"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -2543,24 +2691,24 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
 
             <div className="space-y-2.5">
               {/* Master Notifications ON/OFF */}
-              <div className="flex items-center justify-between p-3 rounded-xl bg-black/30 border border-white/10">
-                <div className="flex items-center gap-2">
+              <div className="flex items-center justify-between p-3.5 rounded-2xl liquid-glass">
+                <div className="flex items-center gap-2.5">
                   {notifEnabled ? (
-                    <Bell className="w-4 h-4 text-emerald-400" />
+                    <Bell className="w-4 h-4 text-emerald-300" />
                   ) : (
                     <BellOff className="w-4 h-4 text-slate-400" />
                   )}
                   <div>
-                    <div className="text-xs font-semibold">Notifications</div>
-                    <div className="text-[10px] text-slate-400">
+                    <div className="text-xs font-semibold text-white">Notifications</div>
+                    <div className="text-[10px] text-slate-300/80">
                       Turn all chat alerts on or off
                     </div>
                   </div>
                 </div>
                 <button
                   onClick={() => void handleToggleNotifications()}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold ${
-                    notifEnabled ? 'bg-emerald-500 text-slate-950' : 'bg-white/10 text-slate-300'
+                  className={`px-3.5 h-8 rounded-full text-xs font-bold transition ${
+                    notifEnabled ? 'bg-emerald-400 text-slate-950' : 'liquid-glass-pill text-slate-200'
                   }`}
                 >
                   {notifEnabled ? 'ON' : 'OFF'}
@@ -2568,24 +2716,24 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
               </div>
 
               {/* 24/7 Background Alerts (Even When App Closed) */}
-              <div className="flex items-center justify-between p-3 rounded-xl bg-black/30 border border-white/10">
-                <div className="flex items-center gap-2 pr-2">
+              <div className="flex items-center justify-between p-3.5 rounded-2xl liquid-glass">
+                <div className="flex items-center gap-2.5 pr-2">
                   <Zap
                     className={`w-4 h-4 shrink-0 ${
                       alwaysOn247 && notifEnabled ? 'text-amber-300' : 'text-slate-400'
                     }`}
                   />
                   <div>
-                    <div className="text-xs font-semibold">24/7 Alerts (App Closed)</div>
-                    <div className="text-[10px] text-slate-400">
+                    <div className="text-xs font-semibold text-white">24/7 Alerts (App Closed)</div>
+                    <div className="text-[10px] text-slate-300/80">
                       Stay running in background to alert when app is closed
                     </div>
                   </div>
                 </div>
                 <button
                   onClick={() => void handleToggleAlwaysOn247()}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold shrink-0 ${
-                    alwaysOn247 ? 'bg-amber-400 text-black' : 'bg-white/10 text-slate-300'
+                  className={`px-3.5 h-8 rounded-full text-xs font-bold shrink-0 transition ${
+                    alwaysOn247 ? 'bg-amber-400 text-black' : 'liquid-glass-pill text-slate-200'
                   }`}
                 >
                   {alwaysOn247 ? 'ON' : 'OFF'}
@@ -2593,14 +2741,14 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
               </div>
 
               {isNativeAndroid() && (
-                <div className="p-3 rounded-xl bg-black/40 border border-white/10 flex items-center justify-between gap-2">
+                <div className="p-3.5 rounded-2xl liquid-glass flex items-center justify-between gap-2">
                   <div className="min-w-0">
                     <div className="text-[11px] font-semibold text-white">
                       {nativePermStatus.hasPermission && nativePermStatus.batteryIgnored
                         ? 'Android 24/7 Permissions Ready'
                         : 'Android Permission Needed'}
                     </div>
-                    <div className="text-[10px] text-slate-400">
+                    <div className="text-[10px] text-slate-300/80">
                       {!nativePermStatus.hasPermission
                         ? 'Allow notification popup & panel permission'
                         : !nativePermStatus.batteryIgnored
@@ -2616,10 +2764,10 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                         setNativePermStatus(getNativeNotificationStatus());
                       }, 500);
                     }}
-                    className={`px-3 py-1.5 rounded-lg text-[11px] font-bold shrink-0 ${
+                    className={`px-3.5 h-8 rounded-full text-[11px] font-bold shrink-0 transition ${
                       nativePermStatus.hasPermission && nativePermStatus.batteryIgnored
-                        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/35'
-                        : 'bg-indigo-500 hover:bg-indigo-400 text-white'
+                        ? 'bg-emerald-400/20 text-emerald-200 border border-emerald-300/40'
+                        : 'bg-sky-500 hover:bg-sky-400 text-white'
                     }`}
                   >
                     {nativePermStatus.hasPermission && nativePermStatus.batteryIgnored
@@ -2630,12 +2778,12 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
               )}
 
               {/* Show on Notification Panel Bar ON/OFF */}
-              <div className="flex items-center justify-between p-3 rounded-xl bg-black/30 border border-white/10">
-                <div className="flex items-center gap-2">
-                  <Smartphone className="w-4 h-4 text-sky-400" />
+              <div className="flex items-center justify-between p-3.5 rounded-2xl liquid-glass">
+                <div className="flex items-center gap-2.5">
+                  <Smartphone className="w-4 h-4 text-sky-300" />
                   <div>
-                    <div className="text-xs font-semibold">Show on Notification Panel</div>
-                    <div className="text-[10px] text-slate-400">
+                    <div className="text-xs font-semibold text-white">Show on Notification Panel</div>
+                    <div className="text-[10px] text-slate-300/80">
                       Show popup banner &amp; phone notification panel bar
                     </div>
                   </div>
@@ -2646,10 +2794,10 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                     setPanelNotification(next);
                     void updatePushPreferences({ guestId: effectiveGuestId, panelNotification: next });
                   }}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold ${
+                  className={`px-3.5 h-8 rounded-full text-xs font-bold transition ${
                     panelNotification
                       ? 'bg-sky-400 text-slate-950'
-                      : 'bg-white/10 text-slate-300'
+                      : 'liquid-glass-pill text-slate-200'
                   }`}
                 >
                   {panelNotification ? 'ON' : 'OFF'}
@@ -2657,12 +2805,12 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
               </div>
 
               {/* Vibration ON/OFF */}
-              <div className="flex items-center justify-between p-3 rounded-xl bg-black/30 border border-white/10">
-                <div className="flex items-center gap-2">
+              <div className="flex items-center justify-between p-3.5 rounded-2xl liquid-glass">
+                <div className="flex items-center gap-2.5">
                   <Vibrate className="w-4 h-4 text-indigo-300" />
                   <div>
-                    <div className="text-xs font-semibold">Vibration</div>
-                    <div className="text-[10px] text-slate-400">
+                    <div className="text-xs font-semibold text-white">Vibration</div>
+                    <div className="text-[10px] text-slate-300/80">
                       Vibrate when new message arrives
                     </div>
                   </div>
@@ -2676,10 +2824,10 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                     }
                     void updatePushPreferences({ guestId: effectiveGuestId, vibration: next });
                   }}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold ${
+                  className={`px-3.5 h-8 rounded-full text-xs font-bold transition ${
                     vibrationEnabled
                       ? 'bg-indigo-400 text-slate-950'
-                      : 'bg-white/10 text-slate-300'
+                      : 'liquid-glass-pill text-slate-200'
                   }`}
                 >
                   {vibrationEnabled ? 'ON' : 'OFF'}
@@ -2687,16 +2835,16 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
               </div>
 
               {/* Notification Chat Preview ON/OFF */}
-              <div className="flex items-center justify-between p-3 rounded-xl bg-black/30 border border-white/10">
-                <div className="flex items-center gap-2">
+              <div className="flex items-center justify-between p-3.5 rounded-2xl liquid-glass">
+                <div className="flex items-center gap-2.5">
                   {chatPreview ? (
                     <Eye className="w-4 h-4 text-violet-300" />
                   ) : (
                     <EyeOff className="w-4 h-4 text-slate-400" />
                   )}
                   <div>
-                    <div className="text-xs font-semibold">Chat Preview</div>
-                    <div className="text-[10px] text-slate-400">
+                    <div className="text-xs font-semibold text-white">Chat Preview</div>
+                    <div className="text-[10px] text-slate-300/80">
                       Show exact chat message text in popup &amp; panel
                     </div>
                   </div>
@@ -2707,8 +2855,8 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                     setChatPreview(next);
                     void updatePushPreferences({ guestId: effectiveGuestId, chatPreview: next });
                   }}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold ${
-                    chatPreview ? 'bg-violet-500 text-white' : 'bg-white/10 text-slate-300'
+                  className={`px-3.5 h-8 rounded-full text-xs font-bold transition ${
+                    chatPreview ? 'bg-violet-500 text-white' : 'liquid-glass-pill text-slate-200'
                   }`}
                 >
                   {chatPreview ? 'ON' : 'OFF'}
@@ -2716,12 +2864,12 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
               </div>
 
               {/* Discreet Lock-Screen Text */}
-              <div className="flex items-center justify-between p-3 rounded-xl bg-black/30 border border-white/10">
-                <div className="flex items-center gap-2">
+              <div className="flex items-center justify-between p-3.5 rounded-2xl liquid-glass">
+                <div className="flex items-center gap-2.5">
                   <Shield className="w-4 h-4 text-amber-300" />
                   <div>
-                    <div className="text-xs font-semibold">Discreet Lock-Screen Text</div>
-                    <div className="text-[10px] text-slate-400">
+                    <div className="text-xs font-semibold text-white">Discreet Lock-Screen Text</div>
+                    <div className="text-[10px] text-slate-300/80">
                       Show Ludo text instead of chat preview
                     </div>
                   </div>
@@ -2732,8 +2880,8 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                     setDiscreetMode(next);
                     void updatePushPreferences({ guestId: effectiveGuestId, discreetMode: next });
                   }}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold ${
-                    discreetMode ? 'bg-amber-400 text-black' : 'bg-white/10 text-slate-300'
+                  className={`px-3.5 h-8 rounded-full text-xs font-bold transition ${
+                    discreetMode ? 'bg-amber-400 text-black' : 'liquid-glass-pill text-slate-200'
                   }`}
                 >
                   {discreetMode ? 'ON' : 'OFF'}
@@ -2741,10 +2889,10 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
               </div>
 
               {/* Partner Online Alerts */}
-              <div className="flex items-center justify-between p-3 rounded-xl bg-black/30 border border-white/10">
+              <div className="flex items-center justify-between p-3.5 rounded-2xl liquid-glass">
                 <div>
-                  <div className="text-xs font-semibold">Partner Online Alerts</div>
-                  <div className="text-[10px] text-slate-400">
+                  <div className="text-xs font-semibold text-white">Partner Online Alerts</div>
+                  <div className="text-[10px] text-slate-300/80">
                     Notify when partner comes online
                   </div>
                 </div>
@@ -2754,8 +2902,8 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                     setNotifyOnline(next);
                     void updatePushPreferences({ guestId: effectiveGuestId, notifyOnline: next });
                   }}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold ${
-                    notifyOnline ? 'bg-emerald-500 text-slate-950' : 'bg-white/10 text-slate-300'
+                  className={`px-3.5 h-8 rounded-full text-xs font-bold transition ${
+                    notifyOnline ? 'bg-emerald-400 text-slate-950' : 'liquid-glass-pill text-slate-200'
                   }`}
                 >
                   {notifyOnline ? 'ON' : 'OFF'}
@@ -2779,7 +2927,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                         : 'Could not send test notification.'
                     );
                   }}
-                  className="w-full h-10 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-semibold"
+                  className="w-full h-11 rounded-2xl liquid-glass-pill hover:bg-white/[0.18] text-xs font-semibold text-white transition"
                 >
                   Send Test Notification
                 </button>
@@ -2787,7 +2935,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
             </div>
 
             {notifStatusMsg && (
-              <div className="p-2.5 rounded-xl bg-black/40 border border-white/10 text-xs text-emerald-300">
+              <div className="p-3 rounded-2xl liquid-glass text-xs text-emerald-300">
                 {notifStatusMsg}
               </div>
             )}
@@ -2797,9 +2945,9 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
 
       {/* Delete All Chat Confirmation Modal */}
       {showClearModal && (
-        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-xs rounded-3xl bg-[#161b2c] border border-rose-500/35 p-5 space-y-4 shadow-2xl text-center">
-            <div className="w-12 h-12 rounded-2xl bg-rose-500/20 border border-rose-500/35 text-rose-400 flex items-center justify-center mx-auto">
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-md flex items-center justify-center p-4">
+          <div className="w-full max-w-xs rounded-[30px] liquid-glass-modal border-rose-400/35 p-5 space-y-4 text-center">
+            <div className="w-12 h-12 rounded-2xl bg-rose-500/20 border border-rose-400/35 text-rose-300 flex items-center justify-center mx-auto">
               <Trash2 className="w-6 h-6" />
             </div>
             <div>
@@ -2812,14 +2960,14 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
               <button
                 type="button"
                 onClick={() => setShowClearModal(false)}
-                className="flex-1 h-11 rounded-xl bg-white/10 hover:bg-white/15 font-display font-bold text-xs text-white"
+                className="flex-1 h-11 rounded-2xl liquid-glass-pill hover:bg-white/[0.18] font-display font-bold text-xs text-white transition"
               >
                 Cancel
               </button>
               <button
                 type="button"
                 onClick={() => void handleDeleteAllChat()}
-                className="flex-1 h-11 rounded-xl bg-rose-600 hover:bg-rose-500 font-display font-bold text-xs text-white shadow-lg"
+                className="flex-1 h-11 rounded-2xl bg-gradient-to-b from-rose-500 to-rose-700 hover:from-rose-400 hover:to-rose-600 font-display font-bold text-xs text-white shadow-lg transition"
               >
                 Delete All
               </button>
@@ -2830,26 +2978,26 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
 
       {/* Chat Password (This Device Only) Modal */}
       {showPinSettingsModal && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-sm rounded-3xl bg-[#0d0d0d] border border-white/15 p-5 space-y-4 shadow-2xl">
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-md flex items-center justify-center p-4">
+          <div className="w-full max-w-sm rounded-[30px] liquid-glass-modal p-5 space-y-4">
             <div className="flex items-center justify-between">
-              <h3 className="font-display font-bold text-sm text-slate-200">
+              <h3 className="font-display font-bold text-sm text-white">
                 Chat Password (This Device Only)
               </h3>
               <button
                 onClick={() => setShowPinSettingsModal(false)}
-                className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/15 flex items-center justify-center text-white"
+                className="w-9 h-9 rounded-full liquid-glass-pill hover:bg-white/[0.18] flex items-center justify-center text-white"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
             {/* Require PIN to Open Chat Status Card */}
-            <div className="flex items-center justify-between px-4 py-3.5 rounded-2xl bg-[#161616] border border-white/15">
+            <div className="flex items-center justify-between px-4 py-3.5 rounded-2xl liquid-glass">
               <div className="flex items-center gap-2.5">
                 <KeyRound
                   className={`w-5 h-5 shrink-0 ${
-                    pinRequired ? 'text-emerald-400' : 'text-slate-400'
+                    pinRequired ? 'text-emerald-300' : 'text-slate-400'
                   }`}
                 />
                 <span className="text-sm font-medium text-white">
@@ -2858,7 +3006,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
               </div>
               <span
                 className={`text-sm font-bold ${
-                  pinRequired ? 'text-emerald-400' : 'text-slate-400'
+                  pinRequired ? 'text-emerald-300' : 'text-slate-400'
                 }`}
               >
                 {pinRequired ? 'On' : 'Off'}
@@ -2875,7 +3023,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                     localStorage.getItem(PIN_HASH_KEY) ? 'change' : 'create'
                   );
                 }}
-                className="h-11 rounded-2xl bg-[#161616] hover:bg-[#1f1f1f] border border-white/15 font-display font-semibold text-xs text-white transition"
+                className="h-11 rounded-2xl liquid-glass hover:bg-white/[0.14] font-display font-semibold text-xs text-white transition"
               >
                 Change PIN
               </button>
@@ -2894,14 +3042,14 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                     setPinActionMode('create');
                   }
                 }}
-                className="h-11 rounded-2xl bg-[#161616] hover:bg-[#1f1f1f] border border-white/15 font-display font-semibold text-xs text-white transition"
+                className="h-11 rounded-2xl liquid-glass hover:bg-white/[0.14] font-display font-semibold text-xs text-white transition"
               >
                 {pinRequired ? 'Turn PIN Off' : 'Turn PIN On'}
               </button>
             </div>
 
             {pinNotice && (
-              <div className="px-3 py-2 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-xs text-emerald-300 text-center">
+              <div className="px-3 py-2 rounded-2xl bg-emerald-400/15 border border-emerald-400/35 text-xs text-emerald-200 text-center">
                 {pinNotice}
               </div>
             )}
@@ -2911,23 +3059,23 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
 
       {/* Chat Settings Modal (Nickname, PIN, Delete Chat & Channel Controls) */}
       {showSettingsModal && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-sm rounded-3xl bg-[#0d0d0d] border border-white/15 p-5 space-y-4 shadow-2xl max-h-[88vh] overflow-y-auto no-scrollbar">
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-md flex items-center justify-center p-4">
+          <div className="w-full max-w-sm rounded-[30px] liquid-glass-modal p-5 space-y-4 max-h-[88vh] overflow-y-auto no-scrollbar">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
-                <Settings className="w-5 h-5 text-indigo-400" />
+                <Settings className="w-5 h-5 text-sky-300" />
                 <h3 className="font-display font-bold text-lg text-white">Chat Settings</h3>
               </div>
               <button
                 onClick={() => setShowSettingsModal(false)}
-                className="w-9 h-9 rounded-full bg-white/10 hover:bg-white/15 flex items-center justify-center text-white"
+                className="w-9 h-9 rounded-full liquid-glass-pill hover:bg-white/[0.18] flex items-center justify-center text-white"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
             <form onSubmit={(e) => void handleSaveNickname(e)} className="space-y-2">
-              <label className="block text-xs font-semibold text-slate-300">
+              <label className="block text-xs font-semibold text-slate-200">
                 Your Nickname
               </label>
               <div className="flex gap-2">
@@ -2936,49 +3084,49 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                   onChange={(e) => setNicknameInput(e.target.value)}
                   maxLength={24}
                   placeholder="Enter nickname"
-                  className="flex-1 h-11 px-3.5 rounded-xl bg-black border border-white/15 text-sm text-white focus:outline-none focus:border-indigo-400"
+                  className="flex-1 h-11 px-4 rounded-2xl bg-white/[0.08] border border-white/20 text-sm text-white focus:outline-none focus:border-sky-300/70"
                 />
                 <button
                   type="submit"
                   disabled={!nicknameInput.trim()}
-                  className="px-4 h-11 rounded-xl bg-indigo-500 hover:bg-indigo-600 disabled:opacity-45 font-display font-bold text-xs text-white shrink-0 transition"
+                  className="px-4 h-11 rounded-2xl bg-gradient-to-b from-sky-400 to-blue-600 disabled:opacity-45 font-display font-bold text-xs text-white shrink-0 transition"
                 >
                   Save
                 </button>
               </div>
               {nicknameSavedMsg && (
-                <div className="text-xs text-emerald-400 font-medium">{nicknameSavedMsg}</div>
+                <div className="text-xs text-emerald-300 font-medium">{nicknameSavedMsg}</div>
               )}
             </form>
 
-            <div className="pt-2 border-t border-white/10 space-y-2">
+            <div className="pt-2 border-t border-white/15 space-y-2">
               <button
                 type="button"
                 onClick={toggleVersityMode}
-                className={`w-full px-3.5 py-2.5 rounded-xl border flex items-center justify-between text-xs font-semibold transition ${
+                className={`w-full px-3.5 py-3 rounded-2xl flex items-center justify-between text-xs font-semibold transition ${
                   versityMode
-                    ? 'bg-emerald-500/15 hover:bg-emerald-500/20 border-emerald-400/40 text-white'
-                    : 'bg-[#161616] hover:bg-[#1f1f1f] border-white/10 text-white'
+                    ? 'bg-emerald-400/20 border border-emerald-300/40 text-white'
+                    : 'liquid-glass hover:bg-white/[0.14] text-white'
                 }`}
               >
                 <span className="flex items-center gap-2.5 text-left min-w-0">
                   <GraduationCap
                     className={`w-4 h-4 shrink-0 ${
-                      versityMode ? 'text-emerald-400' : 'text-indigo-300'
+                      versityMode ? 'text-emerald-300' : 'text-sky-300'
                     }`}
                   />
                   <span className="min-w-0">
                     <span className="block">Versity Mode</span>
-                    <span className="block text-[10px] font-normal text-slate-400">
+                    <span className="block text-[10px] font-normal text-slate-300/80">
                       Reopen straight to chat without Home or PIN
                     </span>
                   </span>
                 </span>
                 <span
-                  className={`shrink-0 ml-2 px-2 py-0.5 rounded-md font-bold ${
+                  className={`shrink-0 ml-2 px-2.5 py-0.5 rounded-full font-bold ${
                     versityMode
-                      ? 'bg-emerald-500 text-slate-950'
-                      : 'bg-white/10 text-slate-400'
+                      ? 'bg-emerald-400 text-slate-950'
+                      : 'liquid-glass-pill text-slate-300'
                   }`}
                 >
                   {versityMode ? 'ON' : 'OFF'}
@@ -2991,18 +3139,18 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                   setShowSettingsModal(false);
                   setShowNotifModal(true);
                 }}
-                className="w-full h-11 px-3.5 rounded-xl bg-[#161616] hover:bg-[#1f1f1f] border border-white/10 flex items-center justify-between text-xs font-semibold text-white"
+                className="w-full h-11 px-3.5 rounded-2xl liquid-glass hover:bg-white/[0.14] flex items-center justify-between text-xs font-semibold text-white transition"
               >
                 <span className="flex items-center gap-2">
-                  <Bell className="w-4 h-4 text-amber-400" />
+                  <Bell className="w-4 h-4 text-amber-300" />
                   <span>24/7 Notifications</span>
                 </span>
                 <span
                   className={
                     notifEnabled && alwaysOn247
-                      ? 'text-emerald-400'
+                      ? 'text-emerald-300'
                       : notifEnabled
-                      ? 'text-sky-400'
+                      ? 'text-sky-300'
                       : 'text-slate-400'
                   }
                 >
@@ -3017,13 +3165,13 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                   setPinNotice(null);
                   setShowPinSettingsModal(true);
                 }}
-                className="w-full h-11 px-3.5 rounded-xl bg-[#161616] hover:bg-[#1f1f1f] border border-white/10 flex items-center justify-between text-xs font-semibold text-white"
+                className="w-full h-11 px-3.5 rounded-2xl liquid-glass hover:bg-white/[0.14] flex items-center justify-between text-xs font-semibold text-white transition"
               >
                 <span className="flex items-center gap-2">
-                  <Lock className="w-4 h-4 text-emerald-400" />
+                  <Lock className="w-4 h-4 text-emerald-300" />
                   <span>Chat Password (PIN)</span>
                 </span>
-                <span className={pinRequired ? 'text-emerald-400' : 'text-slate-400'}>
+                <span className={pinRequired ? 'text-emerald-300' : 'text-slate-400'}>
                   {pinRequired ? 'On' : 'Off'}
                 </span>
               </button>
@@ -3036,13 +3184,13 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                   setRoomCode('');
                   setJoinedRoom(false);
                 }}
-                className="w-full h-11 px-3.5 rounded-xl bg-[#161616] hover:bg-[#1f1f1f] border border-white/10 flex items-center justify-between text-xs font-semibold text-white"
+                className="w-full h-11 px-3.5 rounded-2xl liquid-glass hover:bg-white/[0.14] flex items-center justify-between text-xs font-semibold text-white transition"
               >
                 <span className="flex items-center gap-2">
-                  <Users className="w-4 h-4 text-sky-400" />
+                  <Users className="w-4 h-4 text-sky-300" />
                   <span>Join / Switch Channel</span>
                 </span>
-                <span className="font-mono-num text-slate-400">
+                <span className="font-mono-num text-slate-300">
                   {roomCode} ({members.length}/{MAX_CHANNEL_MEMBERS})
                 </span>
               </button>
@@ -3054,13 +3202,13 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                   setShowSettingsModal(false);
                   setShowClearModal(true);
                 }}
-                className="w-full h-11 px-3.5 rounded-xl bg-[#161616] hover:bg-rose-500/15 border border-white/10 disabled:opacity-40 flex items-center justify-between text-xs font-semibold text-rose-300"
+                className="w-full h-11 px-3.5 rounded-2xl liquid-glass hover:bg-rose-500/20 disabled:opacity-40 flex items-center justify-between text-xs font-semibold text-rose-200 transition"
               >
                 <span className="flex items-center gap-2">
                   <Trash2 className="w-4 h-4" />
                   <span>Delete All Chat</span>
                 </span>
-                <span className="text-[11px] text-slate-400">{messages.length} msgs</span>
+                <span className="text-[11px] text-slate-300">{messages.length} msgs</span>
               </button>
 
               <button
@@ -3069,13 +3217,13 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                   setShowSettingsModal(false);
                   setShowLeaveModal(true);
                 }}
-                className="w-full h-11 px-3.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 flex items-center justify-between text-xs font-semibold text-rose-300"
+                className="w-full h-11 px-3.5 rounded-2xl bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/40 flex items-center justify-between text-xs font-semibold text-rose-200 transition"
               >
                 <span className="flex items-center gap-2">
                   <LogOut className="w-4 h-4" />
                   <span>Leave This Channel</span>
                 </span>
-                <span className="font-mono-num text-rose-300/80">{roomCode}</span>
+                <span className="font-mono-num text-rose-200/80">{roomCode}</span>
               </button>
             </div>
           </div>
@@ -3084,9 +3232,9 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
 
       {/* Leave Channel Confirmation Modal */}
       {showLeaveModal && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-xs rounded-3xl bg-[#0d0d0d] border border-rose-500/35 p-5 space-y-4 shadow-2xl text-center">
-            <div className="w-12 h-12 rounded-2xl bg-rose-500/20 border border-rose-500/35 text-rose-400 flex items-center justify-center mx-auto">
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-md flex items-center justify-center p-4">
+          <div className="w-full max-w-xs rounded-[30px] liquid-glass-modal border-rose-400/35 p-5 space-y-4 text-center">
+            <div className="w-12 h-12 rounded-2xl bg-rose-500/20 border border-rose-400/35 text-rose-300 flex items-center justify-center mx-auto">
               <LogOut className="w-6 h-6" />
             </div>
             <div>
@@ -3101,14 +3249,14 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
               <button
                 type="button"
                 onClick={() => setShowLeaveModal(false)}
-                className="flex-1 h-11 rounded-xl bg-white/10 hover:bg-white/15 font-display font-bold text-xs text-white"
+                className="flex-1 h-11 rounded-2xl liquid-glass-pill hover:bg-white/[0.18] font-display font-bold text-xs text-white transition"
               >
                 Stay
               </button>
               <button
                 type="button"
                 onClick={() => void handleLeaveChannel()}
-                className="flex-1 h-11 rounded-xl bg-rose-600 hover:bg-rose-500 font-display font-bold text-xs text-white shadow-lg"
+                className="flex-1 h-11 rounded-2xl bg-gradient-to-b from-rose-500 to-rose-700 hover:from-rose-400 hover:to-rose-600 font-display font-bold text-xs text-white shadow-lg transition"
               >
                 Leave Channel
               </button>

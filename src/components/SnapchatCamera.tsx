@@ -527,7 +527,7 @@ export const SnapchatCamera: React.FC<SnapchatCameraProps> = ({
       }
     }
 
-    // Record for reliable iOS Safari (MP4) & Android (WebM/MP4) playback/upload
+    // Record for universal playback across Web, Android APK WebView, and iOS Safari
     const apple = isAppleMobileDevice();
     const preferredTypes = apple
       ? [
@@ -538,11 +538,12 @@ export const SnapchatCamera: React.FC<SnapchatCameraProps> = ({
           'video/webm',
         ]
       : [
-          'video/webm;codecs=vp8,opus',
-          'video/webm;codecs=vp9,opus',
-          'video/webm',
           'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+          'video/mp4;codecs=h264,aac',
+          'video/webm;codecs=vp8,opus',
+          'video/webm',
           'video/mp4',
+          'video/webm;codecs=vp9,opus',
         ];
 
     const supportedMime =

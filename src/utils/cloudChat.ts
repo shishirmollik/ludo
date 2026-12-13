@@ -481,7 +481,26 @@ export function isFirestoreMediaUrl(url?: string): boolean {
   return Boolean(url && url.startsWith(FIRESTORE_MEDIA_PREFIX));
 }
 
-export async function resolveCloudMediaUrl(mediaUrl: string): Promise<string> {
+export function normalizePlayableMimeType(rawMime?: string): string {
+  const clean = (rawMime || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+  if (
+    clean === 'video/quicktime' ||
+    clean === 'video/x-m4v' ||
+    clean === 'video/mp4v-es' ||
+    clean === 'video/3gpp'
+  ) {
+    return 'video/mp4';
+  }
+  if (clean === 'audio/x-m4a' || clean === 'audio/mp4a-latm') {
+    return 'audio/mp4';
+  }
+  return clean;
+}
+
+export async function resolveCloudMediaUrl(
+  mediaUrl: string,
+  fallbackMimeType?: string
+): Promise<string> {
   if (!isFirestoreMediaUrl(mediaUrl)) {
     return mediaUrl;
   }
@@ -502,7 +521,8 @@ export async function resolveCloudMediaUrl(mediaUrl: string): Promise<string> {
     if (!headerSnap.exists()) {
       throw new Error('Media expired or removed');
     }
-    const mimeType = String(headerSnap.data().mimeType || 'application/octet-stream');
+    const rawHeaderMime = String(headerSnap.data().mimeType || fallbackMimeType || 'application/octet-stream');
+    const mimeType = normalizePlayableMimeType(rawHeaderMime);
 
     const chunksSnap = await getDocs(
       query(
