@@ -239,6 +239,16 @@ export async function leaveCloudChannel(params: {
   }
 }
 
+export async function kickCloudChannelMember(params: {
+  channelCode: string;
+  targetGuestId: string;
+}): Promise<void> {
+  return leaveCloudChannel({
+    channelCode: params.channelCode,
+    guestId: params.targetGuestId,
+  });
+}
+
 export async function updateCloudMemberPresence(params: {
   channelCode: string;
   guestId: string;

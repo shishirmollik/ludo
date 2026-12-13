@@ -8,6 +8,10 @@ export interface LudoAndroidBridgeApi {
   syncNotificationConfig: (jsonConfig: string) => void;
   updateForegroundChatState: (inActiveChat: boolean, lastSeenMsgMs: number) => void;
   showNativeNotification: (title: string, body: string, vibration: boolean) => void;
+  beginMediaSave?: (saveId: string) => void;
+  appendMediaSaveChunk?: (saveId: string, base64Chunk: string) => boolean;
+  cancelMediaSave?: (saveId: string) => void;
+  finishMediaSave?: (saveId: string, fileName: string, mimeType: string) => string;
 }
 
 declare global {
@@ -328,4 +332,72 @@ export async function showLocalBackgroundNotification(
   } catch {
     // ignore inside restricted iframes
   }
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    const slice = bytes.subarray(i, Math.min(i + step, bytes.length));
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+export async function saveMediaBlobToDevice(
+  blob: Blob,
+  fileName: string,
+  mimeType: string
+): Promise<{ ok: boolean; location: string; error?: string }> {
+  const cleanMime = (mimeType || blob.type || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+  const bridge = typeof window !== 'undefined' ? window.LudoAndroidBridge : undefined;
+
+  if (bridge && typeof bridge.beginMediaSave === 'function' && typeof bridge.appendMediaSaveChunk === 'function' && typeof bridge.finishMediaSave === 'function') {
+    const saveId = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    try {
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      bridge.beginMediaSave(saveId);
+      const chunkBytes = 192 * 1024; // 196608 (divisible by 3 for clean Base64 chunks)
+      for (let offset = 0; offset < bytes.length; offset += chunkBytes) {
+        const slice = bytes.subarray(offset, Math.min(offset + chunkBytes, bytes.length));
+        const ok = bridge.appendMediaSaveChunk(saveId, bytesToBase64(slice));
+        if (!ok) {
+          bridge.cancelMediaSave?.(saveId);
+          return { ok: false, location: '', error: 'Failed while writing file chunks.' };
+        }
+      }
+      const result = bridge.finishMediaSave(saveId, fileName, cleanMime) || '';
+      if (result.startsWith('OK:')) {
+        return { ok: true, location: result.slice(3) || 'Gallery' };
+      }
+      return {
+        ok: false,
+        location: '',
+        error: result.startsWith('ERROR:') ? result.slice(6) : 'Could not save file on device.',
+      };
+    } catch (err) {
+      bridge.cancelMediaSave?.(saveId);
+      return {
+        ok: false,
+        location: '',
+        error: err instanceof Error ? err.message : 'Could not save file on device.',
+      };
+    }
+  }
+
+  // Standard Web / PWA download
+  if (typeof document === 'undefined') {
+    return { ok: false, location: '', error: 'Downloads unavailable here.' };
+  }
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  a.rel = 'noopener';
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  window.setTimeout(() => URL.revokeObjectURL(url), 15000);
+  return { ok: true, location: 'Downloads' };
 }

@@ -7,6 +7,7 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -15,7 +16,6 @@ import android.content.pm.ServiceInfo;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.media.AudioAttributes;
-import android.media.RingtoneManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.IBinder;
@@ -48,7 +48,7 @@ public class ChatBackgroundService extends Service {
     public static final String ACTION_STOP = "com.ludostar.app.ACTION_STOP";
 
     private static final String CHANNEL_BG_SERVICE = "ludostar_bg_service";
-    private static final String CHANNEL_CHAT_ALERTS = "ludostar_chat_alerts_v2";
+    private static final String CHANNEL_CHAT_ALERTS = "ludostar_chat_alerts_v3";
     private static final int SERVICE_NOTIF_ID = 7001;
 
     private static final String DEFAULT_PROJECT_ID = "symbolic-concept-x6t0w";
@@ -166,10 +166,18 @@ public class ChatBackgroundService extends Service {
         }
     }
 
+    private static Uri getNotificationSoundUri(Context ctx) {
+        return Uri.parse(
+            ContentResolver.SCHEME_ANDROID_RESOURCE + "://" + ctx.getPackageName() + "/" + R.raw.meow_notif
+        );
+    }
+
     private void createNotificationChannels() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm == null) return;
+
+        nm.deleteNotificationChannel("ludostar_chat_alerts_v2");
 
         NotificationChannel bgChannel = new NotificationChannel(
             CHANNEL_BG_SERVICE,
@@ -182,7 +190,7 @@ public class ChatBackgroundService extends Service {
         bgChannel.setSound(null, null);
         nm.createNotificationChannel(bgChannel);
 
-        Uri soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+        Uri soundUri = getNotificationSoundUri(this);
         AudioAttributes audioAttr = new AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_NOTIFICATION)
             .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
@@ -548,8 +556,10 @@ public class ChatBackgroundService extends Service {
         NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm == null) return;
 
+        Uri soundUri = getNotificationSoundUri(ctx);
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm.getNotificationChannel(CHANNEL_CHAT_ALERTS) == null) {
-            Uri soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+            nm.deleteNotificationChannel("ludostar_chat_alerts_v2");
             AudioAttributes audioAttr = new AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_NOTIFICATION)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
@@ -593,7 +603,7 @@ public class ChatBackgroundService extends Service {
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setAutoCancel(true)
             .setContentIntent(pi)
-            .setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION));
+            .setSound(soundUri);
 
         if (largeIcon != null) {
             builder.setLargeIcon(largeIcon);

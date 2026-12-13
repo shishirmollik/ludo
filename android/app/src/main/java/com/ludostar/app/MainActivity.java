@@ -2,25 +2,39 @@ package com.ludostar.app;
 
 import android.Manifest;
 import android.annotation.SuppressLint;
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.PowerManager;
+import android.provider.MediaStore;
 import android.provider.Settings;
+import android.util.Base64;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
+import android.widget.Toast;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.BridgeActivity;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.OutputStream;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import org.json.JSONObject;
 
 public class MainActivity extends BridgeActivity {
     private static final int REQ_NOTIF_PERM = 1001;
+    private static final int REQ_STORAGE_PERM = 1002;
     private boolean pendingBatteryPrompt = false;
 
     @Override
@@ -206,6 +220,155 @@ public class MainActivity extends BridgeActivity {
                     id
                 );
             });
+        }
+
+        private final Map<String, ByteArrayOutputStream> pendingSaves = new ConcurrentHashMap<>();
+
+        @JavascriptInterface
+        public void beginMediaSave(String saveId) {
+            if (saveId == null || saveId.isEmpty()) return;
+            if (pendingSaves.size() > 6) {
+                pendingSaves.clear();
+            }
+            pendingSaves.put(saveId, new ByteArrayOutputStream());
+        }
+
+        @JavascriptInterface
+        public boolean appendMediaSaveChunk(String saveId, String base64Chunk) {
+            if (saveId == null || base64Chunk == null) return false;
+            ByteArrayOutputStream baos = pendingSaves.get(saveId);
+            if (baos == null) return false;
+            try {
+                byte[] decoded = Base64.decode(base64Chunk, Base64.DEFAULT);
+                baos.write(decoded);
+                return true;
+            } catch (Exception e) {
+                pendingSaves.remove(saveId);
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public void cancelMediaSave(String saveId) {
+            if (saveId != null) {
+                pendingSaves.remove(saveId);
+            }
+        }
+
+        @JavascriptInterface
+        public String finishMediaSave(String saveId, String fileName, String mimeType) {
+            if (saveId == null) return "ERROR:Invalid save ID";
+            ByteArrayOutputStream baos = pendingSaves.remove(saveId);
+            if (baos == null || baos.size() == 0) {
+                return "ERROR:Empty media file";
+            }
+
+            byte[] bytes = baos.toByteArray();
+            String safeName = (fileName != null && !fileName.trim().isEmpty())
+                ? fileName.trim().replaceAll("[^a-zA-Z0-9._-]", "_")
+                : ("ludostar_" + System.currentTimeMillis() + ".bin");
+            String cleanMime = (mimeType != null && !mimeType.trim().isEmpty())
+                ? mimeType.split(";")[0].trim().toLowerCase()
+                : "application/octet-stream";
+
+            boolean isImage = cleanMime.startsWith("image/");
+            boolean isVideo = cleanMime.startsWith("video/");
+
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ContentResolver resolver = getContentResolver();
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.MediaColumns.DISPLAY_NAME, safeName);
+                    values.put(MediaStore.MediaColumns.MIME_TYPE, cleanMime);
+                    values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+
+                    Uri collection;
+                    String locationLabel;
+                    if (isImage) {
+                        values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/LudoStar");
+                        collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+                        locationLabel = "Gallery (Pictures/LudoStar)";
+                    } else if (isVideo) {
+                        values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/LudoStar");
+                        collection = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+                        locationLabel = "Gallery (Movies/LudoStar)";
+                    } else {
+                        values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/LudoStar");
+                        collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI;
+                        locationLabel = "Downloads/LudoStar";
+                    }
+
+                    Uri itemUri = resolver.insert(collection, values);
+                    if (itemUri == null) {
+                        return "ERROR:Could not create file in storage";
+                    }
+
+                    try (OutputStream os = resolver.openOutputStream(itemUri)) {
+                        if (os == null) {
+                            resolver.delete(itemUri, null, null);
+                            return "ERROR:Could not open output stream";
+                        }
+                        os.write(bytes);
+                        os.flush();
+                    }
+
+                    values.clear();
+                    values.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                    resolver.update(itemUri, values, null, null);
+
+                    runOnUiThread(() -> Toast.makeText(
+                        MainActivity.this,
+                        "Saved to " + locationLabel,
+                        Toast.LENGTH_SHORT
+                    ).show());
+                    return "OK:" + locationLabel;
+                } else {
+                    if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                        != PackageManager.PERMISSION_GRANTED) {
+                        runOnUiThread(() -> ActivityCompat.requestPermissions(
+                            MainActivity.this,
+                            new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE},
+                            REQ_STORAGE_PERM
+                        ));
+                        return "ERROR:Allow Storage permission and tap Download again";
+                    }
+
+                    String dirType = isImage
+                        ? Environment.DIRECTORY_PICTURES
+                        : isVideo
+                        ? Environment.DIRECTORY_MOVIES
+                        : Environment.DIRECTORY_DOWNLOADS;
+                    File baseDir = Environment.getExternalStoragePublicDirectory(dirType);
+                    File targetDir = new File(baseDir, "LudoStar");
+                    if (!targetDir.exists() && !targetDir.mkdirs()) {
+                        targetDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                        if (!targetDir.exists()) targetDir.mkdirs();
+                    }
+
+                    File outFile = new File(targetDir, safeName);
+                    try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                        fos.write(bytes);
+                        fos.flush();
+                    }
+
+                    MediaScannerConnection.scanFile(
+                        MainActivity.this,
+                        new String[]{outFile.getAbsolutePath()},
+                        new String[]{cleanMime},
+                        null
+                    );
+
+                    String locationLabel = (isImage || isVideo) ? "Gallery" : "Downloads";
+                    runOnUiThread(() -> Toast.makeText(
+                        MainActivity.this,
+                        "Saved to " + locationLabel,
+                        Toast.LENGTH_SHORT
+                    ).show());
+                    return "OK:" + locationLabel;
+                }
+            } catch (Exception e) {
+                return "ERROR:" + (e.getMessage() != null ? e.getMessage() : "Save failed");
+            }
         }
     }
 }

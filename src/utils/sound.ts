@@ -1,5 +1,7 @@
 class SoundEngine {
   private ctx: AudioContext | null = null;
+  private messageAudio: HTMLAudioElement | null = null;
+  private readonly messageAudioSrc = '/assets/aistudio/meow_33b27a61.mpeg';
   public enabled = true;
 
   private getContext(): AudioContext | null {
@@ -65,9 +67,44 @@ class SoundEngine {
     this.tone(880, 0.14, 'sine', 0.08, 0.08);
   }
 
-  playMessageChime() {
+  private playFallbackMessageTones() {
     this.tone(784, 0.08, 'sine', 0.05, 0);
     this.tone(1046.5, 0.12, 'sine', 0.06, 0.07);
+  }
+
+  playMessageChime() {
+    if (!this.enabled || typeof window === 'undefined') return;
+    if (typeof Audio === 'undefined') {
+      this.playFallbackMessageTones();
+      return;
+    }
+
+    try {
+      if (!this.messageAudio) {
+        const baseAudio = new Audio(this.messageAudioSrc);
+        baseAudio.preload = 'auto';
+        baseAudio.volume = 0.95;
+        this.messageAudio = baseAudio;
+      }
+
+      const player = this.messageAudio.paused
+        ? this.messageAudio
+        : new Audio(this.messageAudioSrc);
+      player.volume = 0.95;
+      try {
+        player.currentTime = 0;
+      } catch {
+        // ignore seek error before metadata loads
+      }
+      const playPromise = player.play();
+      if (playPromise && typeof playPromise.catch === 'function') {
+        playPromise.catch(() => {
+          this.playFallbackMessageTones();
+        });
+      }
+    } catch {
+      this.playFallbackMessageTones();
+    }
   }
 }
 

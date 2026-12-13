@@ -6,6 +6,7 @@ import {
   Camera,
   Check,
   Copy,
+  Download,
   Eye,
   EyeOff,
   Ghost,
@@ -23,6 +24,7 @@ import {
   Smartphone,
   Timer,
   Trash2,
+  UserMinus,
   Users,
   Vibrate,
   Video,
@@ -44,6 +46,7 @@ import {
   getNotificationPermission,
   isNativeAndroid,
   requestNativePermissions,
+  saveMediaBlobToDevice,
   showLocalBackgroundNotification,
   subscribeToBackgroundPush,
   syncNativeNotificationConfig,
@@ -61,6 +64,7 @@ import {
   deleteSingleCloudMedia,
   isFirestoreMediaUrl,
   joinCloudChannel,
+  kickCloudChannelMember,
   leaveCloudChannel,
   markCloudMessagesSeen,
   MAX_CHANNEL_MEMBERS,
@@ -301,6 +305,29 @@ function formatReplyPreview(ref: Pick<ChatReplyRef, 'type' | 'text' | 'caption'>
   return 'Voice message';
 }
 
+function getDownloadFileName(msg: ChatMessage, mimeType: string): string {
+  const cleanMime = mimeType.split(';')[0].trim().toLowerCase();
+  const extMap: Record<string, string> = {
+    'image/jpeg': 'jpg',
+    'image/jpg': 'jpg',
+    'image/png': 'png',
+    'image/webp': 'webp',
+    'image/gif': 'gif',
+    'video/mp4': 'mp4',
+    'video/webm': 'webm',
+    'video/3gpp': '3gp',
+    'video/quicktime': 'mov',
+    'audio/mp4': 'm4a',
+    'audio/webm': 'webm',
+    'audio/mpeg': 'mp3',
+    'audio/ogg': 'ogg',
+  };
+  const fallbackExt = msg.type === 'video' ? 'mp4' : msg.type === 'voice' ? 'm4a' : 'jpg';
+  const ext = extMap[cleanMime] || fallbackExt;
+  const ts = Math.floor((msg.createdAt || Date.now()) / 1000);
+  return `ludostar-${msg.type}-${ts}.${ext}`;
+}
+
 export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
   guestId,
   onExitToLudo,
@@ -362,15 +389,20 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
   const [swipeOffset, setSwipeOffset] = useState<{ id: string; x: number } | null>(null);
   const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
 
-  // Camera & Snap viewer
+  // Camera & Snap viewer + media download state
   const [showCamera, setShowCamera] = useState(false);
   const [activeSnap, setActiveSnap] = useState<ChatMessage | null>(null);
+  const [downloadingMediaId, setDownloadingMediaId] = useState<string | null>(null);
+  const [downloadNotice, setDownloadNotice] = useState<{ text: string; isError?: boolean } | null>(null);
+  const downloadNoticeTimerRef = useRef<number | null>(null);
 
   // Modals & Notification controls
   const [showVanishModal, setShowVanishModal] = useState(false);
   const [showNotifModal, setShowNotifModal] = useState(false);
   const [showClearModal, setShowClearModal] = useState(false);
   const [showLeaveModal, setShowLeaveModal] = useState(false);
+  const [kickTarget, setKickTarget] = useState<ChatMember | null>(null);
+  const [kickingMember, setKickingMember] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [nicknameInput, setNicknameInput] = useState(initialSavedName);
   const [nicknameSavedMsg, setNicknameSavedMsg] = useState<string | null>(null);
@@ -587,6 +619,15 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
 
     const boot = async () => {
       try {
+        const cap = await checkCloudChannelCapacity(savedCode, effectiveGuestId);
+        if (cancelled) return;
+        if (!cap.alreadyMember) {
+          setRoomCode('');
+          setJoinedRoom(false);
+          setSavedChannels((prev) => prev.filter((c) => c !== savedCode));
+          setJoinError(`You were removed from channel ${savedCode}.`);
+          return;
+        }
         const joined = await joinCloudChannel({
           guestId: effectiveGuestId,
           displayName: restoreName,
@@ -720,6 +761,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     const knownMessageIds = new Set<string>();
     const prevOnlineByMember = new Map<string, boolean>();
     let initialMembersLoaded = false;
+    let sawSelfInChannel = false;
 
     setConnected(typeof navigator === 'undefined' ? true : navigator.onLine);
     const handleOnlineStatus = () => setConnected(navigator.onLine);
@@ -739,6 +781,28 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
         setConnected(true);
         setVanishMode(cfg.vanishMode);
         setVanishTimerSec(cfg.vanishTimerSec);
+        const isStillMember = cfg.memberIds.includes(effectiveGuestId);
+        if (isStillMember) {
+          sawSelfInChannel = true;
+        } else if (sawSelfInChannel) {
+          setJoinedRoom(false);
+          setRoomCode('');
+          setRoomCodeInput('');
+          setMembers([]);
+          setMessages([]);
+          setTypingUsers({});
+          setActiveSnap(null);
+          setReplyingTo(null);
+          setShowVanishModal(false);
+          setShowNotifModal(false);
+          setShowClearModal(false);
+          setShowLeaveModal(false);
+          setShowSettingsModal(false);
+          setShowPinSettingsModal(false);
+          setKickTarget(null);
+          setSavedChannels((prev) => prev.filter((c) => c !== roomCode));
+          setJoinError(`You were removed from channel ${roomCode}.`);
+        }
       },
       onMembers: (list) => {
         setConnected(true);
@@ -1365,6 +1429,61 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     setActiveSnap(msg);
   };
 
+  const showTimedDownloadNotice = (text: string, isError = false) => {
+    if (downloadNoticeTimerRef.current !== null) {
+      clearTimeout(downloadNoticeTimerRef.current);
+    }
+    setDownloadNotice({ text, isError });
+    downloadNoticeTimerRef.current = window.setTimeout(() => {
+      setDownloadNotice(null);
+    }, 3000);
+  };
+
+  const handleDownloadMedia = async (msg: ChatMessage, e?: React.MouseEvent) => {
+    e?.stopPropagation();
+    if (!msg.mediaUrl || downloadingMediaId === msg.id) return;
+
+    setDownloadingMediaId(msg.id);
+    try {
+      const resolvedUrl = isFirestoreMediaUrl(msg.mediaUrl)
+        ? await resolveCloudMediaUrl(msg.mediaUrl, msg.mimeType)
+        : resolveMediaUrl(msg.mediaUrl);
+      if (!resolvedUrl) {
+        throw new Error('Media file URL is unavailable.');
+      }
+
+      const response = await fetch(resolvedUrl);
+      if (!response.ok) {
+        throw new Error('Could not fetch media for download.');
+      }
+      const rawBlob = await response.blob();
+      if (!rawBlob || rawBlob.size === 0) {
+        throw new Error('Media file is empty.');
+      }
+
+      const finalMime = normalizePlayableMimeType(
+        msg.mimeType || rawBlob.type || (msg.type === 'video' ? 'video/mp4' : 'image/jpeg')
+      );
+      const normalizedBlob = new Blob([rawBlob], { type: finalMime });
+      const fileName = getDownloadFileName(msg, finalMime);
+      const savedRes = await saveMediaBlobToDevice(normalizedBlob, fileName, finalMime);
+
+      if (savedRes.ok) {
+        const label = msg.type === 'video' ? 'Video' : msg.type === 'voice' ? 'Audio' : 'Photo';
+        showTimedDownloadNotice(`${label} saved to ${savedRes.location}`);
+      } else {
+        showTimedDownloadNotice(savedRes.error || 'Could not save file.', true);
+      }
+    } catch (err) {
+      showTimedDownloadNotice(
+        err instanceof Error ? err.message : 'Download failed. Try again.',
+        true
+      );
+    } finally {
+      setDownloadingMediaId(null);
+    }
+  };
+
   const scrollToMessage = (targetId: string) => {
     const container = messagesScrollRef.current;
     if (!container) return;
@@ -1594,6 +1713,23 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
         delete next[codeToLeave];
         return next;
       });
+    }
+  };
+
+  const handleKickMember = async (target: ChatMember) => {
+    if (!roomCode || kickingMember) return;
+    setKickingMember(true);
+    try {
+      await kickCloudChannelMember({
+        channelCode: roomCode,
+        targetGuestId: target.guestId,
+      });
+      setMembers((prev) => prev.filter((m) => m.guestId !== target.guestId));
+      setKickTarget(null);
+    } catch (err) {
+      setMediaError(err instanceof Error ? err.message : 'Could not remove member.');
+    } finally {
+      setKickingMember(false);
     }
   };
 
@@ -1964,7 +2100,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
           vanishMode ? 'border-violet-300/20' : 'border-white/10'
         }`}
       >
-        <div className="flex-1 min-w-0 flex items-center gap-3 overflow-x-auto no-scrollbar">
+        <div className="flex-1 min-w-0 flex items-center gap-2 overflow-x-auto no-scrollbar">
           {[...members]
             .sort((a, b) => Number(b.online) - Number(a.online))
             .map((m) => {
@@ -1972,23 +2108,46 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
               const seenTs = m.online
                 ? m.lastOnlineAt || m.lastOfflineAt
                 : m.lastOfflineAt || m.lastOnlineAt;
+              if (isSelf) {
+                return (
+                  <div
+                    key={m.guestId}
+                    className="shrink-0 flex items-center gap-1.5 text-[11px] whitespace-nowrap pr-1"
+                  >
+                    <span
+                      className={`w-2 h-2 rounded-full shrink-0 ${
+                        m.online ? 'bg-emerald-400' : 'bg-zinc-500'
+                      }`}
+                    />
+                    <span className="font-semibold text-white">
+                      {`${guestName || 'You'} (You)`}
+                    </span>
+                    <span className={m.online ? 'text-emerald-300' : 'text-slate-300/75'}>
+                      {m.online ? 'Online' : seenTs ? formatTime(seenTs) : 'Offline'}
+                    </span>
+                  </div>
+                );
+              }
               return (
-                <div
+                <button
                   key={m.guestId}
-                  className="shrink-0 flex items-center gap-1.5 text-[11px] whitespace-nowrap"
+                  type="button"
+                  onClick={() => setKickTarget(m)}
+                  title={`Kick ${m.guestName}`}
+                  aria-label={`Kick ${m.guestName} from channel`}
+                  className="shrink-0 flex items-center gap-1.5 px-2.5 h-7 rounded-full liquid-glass-pill hover:bg-rose-500/20 hover:border-rose-400/40 text-[11px] whitespace-nowrap transition active:scale-95"
                 >
                   <span
                     className={`w-2 h-2 rounded-full shrink-0 ${
                       m.online ? 'bg-emerald-400' : 'bg-zinc-500'
                     }`}
                   />
-                  <span className="font-semibold text-white">
-                    {isSelf ? `${guestName || 'You'} (You)` : m.guestName}
-                  </span>
+                  <span className="font-semibold text-white">{m.guestName}</span>
                   <span className={m.online ? 'text-emerald-300' : 'text-slate-300/75'}>
                     {m.online ? 'Online' : seenTs ? formatTime(seenTs) : 'Offline'}
                   </span>
-                </div>
+                  <UserMinus className="w-3 h-3 text-rose-300 ml-0.5 shrink-0" />
+                </button>
               );
             })}
         </div>
@@ -2309,29 +2468,48 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                     }`}
                   >
                     {quotedReplyBlock && <div className="px-2.5 pt-2.5">{quotedReplyBlock}</div>}
-                    {m.type === 'photo' ? (
-                      <CloudPhoto
-                        mediaUrl={m.mediaUrl}
-                        mimeType={m.mimeType}
-                        alt={m.caption || 'Photo snap'}
-                        className="max-h-72 w-full object-cover"
-                      />
-                    ) : (
-                      <div className="relative min-h-[120px] min-w-[180px] bg-black/40">
-                        <CloudVideo
+                    <div className="relative">
+                      {m.type === 'photo' ? (
+                        <CloudPhoto
                           mediaUrl={m.mediaUrl}
                           mimeType={m.mimeType}
-                          muted
+                          alt={m.caption || 'Photo snap'}
                           className="max-h-72 w-full object-cover"
                         />
-                        <div className="absolute inset-0 bg-black/25 flex items-center justify-center">
-                          <div className="px-3.5 py-2 rounded-full liquid-glass-pill text-xs font-bold text-white flex items-center gap-1.5">
-                            <Video className="w-3.5 h-3.5 text-sky-300" />
-                            <span>Tap to play {m.durationSec ? `(${m.durationSec}s)` : ''}</span>
+                      ) : (
+                        <div className="relative min-h-[120px] min-w-[180px] bg-black/40">
+                          <CloudVideo
+                            mediaUrl={m.mediaUrl}
+                            mimeType={m.mimeType}
+                            muted
+                            className="max-h-72 w-full object-cover"
+                          />
+                          <div className="absolute inset-0 bg-black/25 flex items-center justify-center pointer-events-none">
+                            <div className="px-3.5 py-2 rounded-full liquid-glass-pill text-xs font-bold text-white flex items-center gap-1.5">
+                              <Video className="w-3.5 h-3.5 text-sky-300" />
+                              <span>Tap to play {m.durationSec ? `(${m.durationSec}s)` : ''}</span>
+                            </div>
                           </div>
                         </div>
-                      </div>
-                    )}
+                      )}
+                      {m.mediaUrl && (
+                        <button
+                          type="button"
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onClick={(e) => void handleDownloadMedia(m, e)}
+                          disabled={downloadingMediaId === m.id}
+                          title={`Download ${m.type}`}
+                          aria-label={`Download ${m.type}`}
+                          className="absolute bottom-2.5 right-2.5 z-10 w-8 h-8 rounded-full liquid-glass-pill hover:bg-sky-500/40 text-white flex items-center justify-center shadow-lg transition active:scale-90 disabled:opacity-60"
+                        >
+                          {downloadingMediaId === m.id ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Download className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                      )}
+                    </div>
                     {m.caption && (
                       <div className="px-3.5 py-2 text-xs text-white/95 bg-white/[0.06] backdrop-blur-md border-t border-white/15">
                         {m.caption}
@@ -2366,6 +2544,22 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
         )}
         <div ref={messagesEndRef} />
       </main>
+
+      {/* Download Success / Error Banner */}
+      {downloadNotice && (
+        <div
+          className={`shrink-0 relative z-20 mx-3 mb-1.5 px-3.5 py-2 rounded-2xl backdrop-blur-xl border text-white text-xs flex items-center justify-between gap-2 shadow-lg max-w-3xl sm:mx-auto sm:w-full ${
+            downloadNotice.isError
+              ? 'bg-rose-500/85 border-rose-300/40'
+              : 'bg-emerald-500/80 border-emerald-300/45'
+          }`}
+        >
+          <span>{downloadNotice.text}</span>
+          <button type="button" onClick={() => setDownloadNotice(null)} className="shrink-0 p-1">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {/* Media Upload / Voice Error Banner */}
       {mediaError && (
@@ -2536,20 +2730,52 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
       {/* Fullscreen Snap Viewer */}
       {activeSnap && (
         <div className="fixed inset-0 z-50 bg-black/95 backdrop-blur-2xl flex flex-col justify-between">
-          <div className="p-4 pt-[max(1rem,env(safe-area-inset-top))] flex items-center justify-between liquid-glass-bar border-b border-white/15 z-10">
-            <div>
-              <div className="font-display font-bold text-sm text-white">{activeSnap.senderName}</div>
+          <div className="p-4 pt-[max(1rem,env(safe-area-inset-top))] flex items-center justify-between gap-2 liquid-glass-bar border-b border-white/15 z-10">
+            <div className="min-w-0">
+              <div className="font-display font-bold text-sm text-white truncate">{activeSnap.senderName}</div>
               <div className="text-[11px] text-slate-300">
                 {activeSnap.vanish ? 'Vanishes after closing' : formatTime(activeSnap.createdAt)}
               </div>
             </div>
-            <button
-              onClick={handleCloseSnap}
-              className="w-11 h-11 rounded-full liquid-glass-pill text-white flex items-center justify-center hover:bg-white/20 transition"
-            >
-              <X className="w-5 h-5" />
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              {activeSnap.mediaUrl && (activeSnap.type === 'photo' || activeSnap.type === 'video') && (
+                <button
+                  type="button"
+                  onClick={() => void handleDownloadMedia(activeSnap)}
+                  disabled={downloadingMediaId === activeSnap.id}
+                  aria-label={`Download ${activeSnap.type}`}
+                  title={`Download ${activeSnap.type}`}
+                  className="px-3.5 h-11 rounded-full liquid-glass-pill text-white flex items-center justify-center gap-1.5 hover:bg-sky-500/30 transition active:scale-95 disabled:opacity-60 text-xs font-semibold"
+                >
+                  {downloadingMediaId === activeSnap.id ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Download className="w-4 h-4" />
+                  )}
+                  <span>{downloadingMediaId === activeSnap.id ? 'Saving...' : 'Save'}</span>
+                </button>
+              )}
+              <button
+                onClick={handleCloseSnap}
+                aria-label="Close viewer"
+                className="w-11 h-11 rounded-full liquid-glass-pill text-white flex items-center justify-center hover:bg-white/20 transition"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
           </div>
+
+          {downloadNotice && (
+            <div
+              className={`mx-4 mt-2 px-3.5 py-2 rounded-2xl backdrop-blur-xl border text-white text-xs text-center shadow-lg ${
+                downloadNotice.isError
+                  ? 'bg-rose-500/85 border-rose-300/40'
+                  : 'bg-emerald-500/80 border-emerald-300/45'
+              }`}
+            >
+              {downloadNotice.text}
+            </div>
+          )}
 
           <div className="flex-1 flex items-center justify-center overflow-hidden p-4 min-h-0">
             {activeSnap.type === 'photo' ? (
@@ -3100,6 +3326,59 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
             </form>
 
             <div className="pt-2 border-t border-white/15 space-y-2">
+              <div className="flex items-center justify-between text-[11px] font-semibold text-slate-300/80 px-1">
+                <span>Group Members</span>
+                <span className="font-mono-num">
+                  {members.length}/{MAX_CHANNEL_MEMBERS}
+                </span>
+              </div>
+              <div className="space-y-1.5">
+                {members.map((m) => {
+                  const isSelf = m.guestId === effectiveGuestId;
+                  return (
+                    <div
+                      key={m.guestId}
+                      className="px-3.5 py-2 rounded-2xl liquid-glass flex items-center justify-between gap-2"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span
+                          className={`w-2 h-2 rounded-full shrink-0 ${
+                            m.online ? 'bg-emerald-400' : 'bg-zinc-500'
+                          }`}
+                        />
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold text-white truncate">
+                            {isSelf ? `${guestName || 'You'} (You)` : m.guestName}
+                          </div>
+                          <div className="text-[10px] text-slate-300/75">
+                            {m.online ? 'Online' : 'Offline'}
+                          </div>
+                        </div>
+                      </div>
+                      {isSelf ? (
+                        <span className="px-2.5 py-1 rounded-full liquid-glass-pill text-[10px] font-semibold text-slate-300 shrink-0">
+                          You
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowSettingsModal(false);
+                            setKickTarget(m);
+                          }}
+                          className="px-3 h-8 rounded-full bg-rose-500/20 hover:bg-rose-500/35 border border-rose-400/40 text-[11px] font-bold text-rose-200 flex items-center gap-1 shrink-0 transition"
+                        >
+                          <UserMinus className="w-3 h-3" />
+                          <span>Kick</span>
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="pt-2 border-t border-white/15 space-y-2">
               <button
                 type="button"
                 onClick={toggleVersityMode}
@@ -3224,6 +3503,48 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                   <span>Leave This Channel</span>
                 </span>
                 <span className="font-mono-num text-rose-200/80">{roomCode}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Kick Member Confirmation Modal */}
+      {kickTarget && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-md flex items-center justify-center p-4">
+          <div className="w-full max-w-xs rounded-[30px] liquid-glass-modal border-rose-400/35 p-5 space-y-4 text-center">
+            <div className="w-12 h-12 rounded-2xl bg-rose-500/20 border border-rose-400/35 text-rose-300 flex items-center justify-center mx-auto">
+              <UserMinus className="w-6 h-6" />
+            </div>
+            <div>
+              <h3 className="font-display font-bold text-lg text-white">
+                Kick {kickTarget.guestName}?
+              </h3>
+              <p className="text-xs text-slate-300 mt-1">
+                {kickTarget.guestName} will be removed from channel {roomCode} immediately.
+              </p>
+            </div>
+            <div className="flex gap-2.5">
+              <button
+                type="button"
+                disabled={kickingMember}
+                onClick={() => setKickTarget(null)}
+                className="flex-1 h-11 rounded-2xl liquid-glass-pill hover:bg-white/[0.18] font-display font-bold text-xs text-white transition"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={kickingMember}
+                onClick={() => void handleKickMember(kickTarget)}
+                className="flex-1 h-11 rounded-2xl bg-gradient-to-b from-rose-500 to-rose-700 hover:from-rose-400 hover:to-rose-600 disabled:opacity-50 font-display font-bold text-xs text-white shadow-lg flex items-center justify-center gap-1.5 transition"
+              >
+                {kickingMember ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <UserMinus className="w-4 h-4" />
+                )}
+                <span>{kickingMember ? 'Kicking...' : 'Kick'}</span>
               </button>
             </div>
           </div>

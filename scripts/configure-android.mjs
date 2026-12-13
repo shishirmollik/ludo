@@ -45,6 +45,13 @@ if (missingPerms.length > 0) {
   );
 }
 
+if (!manifest.includes('android.permission.WRITE_EXTERNAL_STORAGE')) {
+  manifest = manifest.replace(
+    /<application\b/,
+    `    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />\n\n    <application`
+  );
+}
+
 // Allow hardware camera to be optional so devices/emulators without camera can still install
 if (!manifest.includes('android.hardware.camera')) {
   manifest = manifest.replace(
@@ -72,6 +79,15 @@ if (!fs.existsSync(javaPackageDir)) {
 const mainActivityPath = path.join(javaPackageDir, 'MainActivity.java');
 if (fs.existsSync(mainActivityPath)) {
   console.log('Verified MainActivity.java, ChatBackgroundService.java, and BootReceiver.java.');
+}
+
+// 2b. Copy custom meow chat notification sound into res/raw/meow_notif.mp3
+const meowSrc = path.join(root, 'public', 'assets', 'aistudio', 'meow_33b27a61.mpeg');
+if (fs.existsSync(meowSrc)) {
+  const rawDir = path.join(resDir, 'raw');
+  if (!fs.existsSync(rawDir)) fs.mkdirSync(rawDir, { recursive: true });
+  fs.copyFileSync(meowSrc, path.join(rawDir, 'meow_notif.mp3'));
+  console.log('Bundled custom meow notification sound (res/raw/meow_notif.mp3).');
 }
 
 // 3. Copy/resize Ludo Star app icon into Android mipmap densities
