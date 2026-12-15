@@ -40,26 +40,17 @@ function isAppleMobileDevice(): boolean {
   );
 }
 
-function getPortraitTargetSize(
+function getUncroppedTargetSize(
   vw: number,
   vh: number,
-  maxShort: number,
-  maxLong: number
+  maxLongSide: number
 ): { width: number; height: number } {
   if (vw <= 0 || vh <= 0) {
-    return { width: maxShort, height: maxLong };
+    return { width: 1080, height: 1440 };
   }
-  if (vh >= vw) {
-    const scale = Math.min(1, maxShort / vw, maxLong / vh);
-    return {
-      width: Math.max(2, Math.round((vw * scale) / 2) * 2),
-      height: Math.max(2, Math.round((vh * scale) / 2) * 2),
-    };
-  }
-  const cropW = vh * (3 / 4);
-  const scale = Math.min(1, maxShort / cropW, maxLong / vh);
+  const scale = Math.min(1, maxLongSide / Math.max(vw, vh));
   return {
-    width: Math.max(2, Math.round((cropW * scale) / 2) * 2),
+    width: Math.max(2, Math.round((vw * scale) / 2) * 2),
     height: Math.max(2, Math.round((vh * scale) / 2) * 2),
   };
 }
@@ -404,17 +395,17 @@ export const SnapchatCamera: React.FC<SnapchatCameraProps> = ({
     [facingMode]
   );
 
-  // Render zoomed & mirrored portrait photo frame onto canvas at full uncropped phone resolution
+  // Render full uncropped camera frame onto canvas preserving exact sensor aspect ratio
+  // Capped at 960px long side & 0.72 JPEG quality to reduce Firestore read/write units by ~10x
   const drawFrameToCanvas = useCallback(() => {
     const video = videoRef.current;
     const canvas = canvasRef.current;
     if (!video || !canvas || video.videoWidth === 0 || video.videoHeight === 0) return false;
 
-    const { width, height } = getPortraitTargetSize(
+    const { width, height } = getUncroppedTargetSize(
       video.videoWidth,
       video.videoHeight,
-      1920,
-      2560
+      960
     );
     return renderCoverFrame(video, canvas, width, height, true);
   }, [renderCoverFrame]);
@@ -440,7 +431,7 @@ export const SnapchatCamera: React.FC<SnapchatCameraProps> = ({
         });
       },
       'image/jpeg',
-      0.92
+      0.72
     );
   }, [drawFrameToCanvas]);
 
@@ -482,8 +473,8 @@ export const SnapchatCamera: React.FC<SnapchatCameraProps> = ({
 
     stopRecordLoop();
 
-    // Record matching the phone's full uncropped portrait aspect ratio at Full HD (up to 1080p)
-    // so video has zero crop/zoom by default and smooth slide-to-zoom + front mirroring are baked in.
+    // Record matching the camera's exact uncropped aspect ratio (capped at 540px long side & 500kbps)
+    // so video has zero cropping while using ~5x fewer Firestore quota units.
     let recordingStream: MediaStream = stream;
 
     if (video && video.videoWidth > 0 && video.videoHeight > 0) {
@@ -491,16 +482,15 @@ export const SnapchatCamera: React.FC<SnapchatCameraProps> = ({
         recCanvasRef.current = document.createElement('canvas');
       }
       const recCanvas = recCanvasRef.current;
-      const { width: recW, height: recH } = getPortraitTargetSize(
+      const { width: recW, height: recH } = getUncroppedTargetSize(
         video.videoWidth,
         video.videoHeight,
-        1080,
-        1920
+        540
       );
       renderCoverFrame(video, recCanvas, recW, recH, true);
 
       if (typeof recCanvas.captureStream === 'function') {
-        const canvasStream = recCanvas.captureStream(30);
+        const canvasStream = recCanvas.captureStream(20);
         if (canvasStream.getVideoTracks().length > 0) {
           recCanvasStreamRef.current = canvasStream;
           const combinedTracks = [
@@ -512,7 +502,7 @@ export const SnapchatCamera: React.FC<SnapchatCameraProps> = ({
           let lastDraw = 0;
           const drawLoop = (now: number) => {
             if (!isRecordingRef.current) return;
-            if (now - lastDraw >= 32) {
+            if (now - lastDraw >= 48) {
               lastDraw = now;
               const liveVideo = videoRef.current;
               const liveCanvas = recCanvasRef.current;
@@ -556,8 +546,8 @@ export const SnapchatCamera: React.FC<SnapchatCameraProps> = ({
     try {
       recorder = new MediaRecorder(recordingStream, {
         ...(supportedMime ? { mimeType: supportedMime } : {}),
-        videoBitsPerSecond: 2_500_000,
-        audioBitsPerSecond: 96_000,
+        videoBitsPerSecond: 500_000,
+        audioBitsPerSecond: 40_000,
       });
     } catch {
       try {
@@ -960,7 +950,7 @@ export const SnapchatCamera: React.FC<SnapchatCameraProps> = ({
               <img
                 src={captured.previewUrl}
                 alt="Captured snap"
-                className="max-w-full max-h-full w-full h-full object-contain"
+                className="max-w-full max-h-full w-auto h-auto object-contain"
               />
             ) : videoPreviewFailed ? (
               <div className="p-6 text-center space-y-2 text-white/80">
@@ -980,7 +970,7 @@ export const SnapchatCamera: React.FC<SnapchatCameraProps> = ({
                 playsInline
                 controls
                 onError={() => setVideoPreviewFailed(true)}
-                className="max-w-full max-h-full w-full h-full object-contain"
+                className="max-w-full max-h-full w-auto h-auto object-contain"
               />
             )}
 

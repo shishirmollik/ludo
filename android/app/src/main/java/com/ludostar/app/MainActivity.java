@@ -209,6 +209,29 @@ public class MainActivity extends BridgeActivity {
         }
 
         @JavascriptInterface
+        public int getBackgroundReadUnitsToday(String ptDate) {
+            SharedPreferences prefs = getSharedPreferences(ChatBackgroundService.PREFS_NAME, MODE_PRIVATE);
+            String targetDate = (ptDate != null && !ptDate.trim().isEmpty())
+                ? ptDate.trim()
+                : ChatBackgroundService.getCurrentPacificDateKey();
+            String storedDate = prefs.getString("bgQuotaPtDate", "");
+            if (!targetDate.equals(storedDate)) {
+                return 0;
+            }
+            return Math.max(0, prefs.getInt("bgReadUnitsToday", 0));
+        }
+
+        @JavascriptInterface
+        public boolean isBackgroundQuotaExhaustedToday(String ptDate) {
+            SharedPreferences prefs = getSharedPreferences(ChatBackgroundService.PREFS_NAME, MODE_PRIVATE);
+            String targetDate = (ptDate != null && !ptDate.trim().isEmpty())
+                ? ptDate.trim()
+                : ChatBackgroundService.getCurrentPacificDateKey();
+            String storedDate = prefs.getString("bgQuotaPtDate", "");
+            return targetDate.equals(storedDate) && prefs.getBoolean("bgQuotaExhaustedToday", false);
+        }
+
+        @JavascriptInterface
         public void showNativeNotification(String title, String body, boolean vibration) {
             runOnUiThread(() -> {
                 int id = (int) (System.currentTimeMillis() & 0x7FFFFFFF);

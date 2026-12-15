@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Activity,
   ArrowLeft,
   Bell,
   BellOff,
@@ -17,6 +18,7 @@ import {
   Lock,
   LogOut,
   Mic,
+  RefreshCw,
   Reply,
   Send,
   Settings,
@@ -62,6 +64,7 @@ import {
   clearCloudMessages,
   deleteCloudMessages,
   deleteSingleCloudMedia,
+  hasCachedCloudMedia,
   isFirestoreMediaUrl,
   joinCloudChannel,
   kickCloudChannelMember,
@@ -78,6 +81,13 @@ import {
   updateCloudVanishConfig,
   uploadMediaToCloud,
 } from '../utils/cloudChat';
+import { formatFirestoreErrorMessage, isQuotaExceededError } from '../firebase';
+import { compressImageBlob, compressVideoBlobIfNeeded } from '../utils/mediaCompress';
+import {
+  getReadQuotaSnapshot,
+  ReadQuotaSnapshot,
+  subscribeReadQuota,
+} from '../utils/quotaTracker';
 
 const CHAT_PROFILE_KEY = 'ludostar_secret_guest_v1';
 
@@ -95,15 +105,15 @@ function getSenderAccent(senderId: string) {
   return SENDER_ACCENTS[hash % SENDER_ACCENTS.length];
 }
 
-function useResolvedMediaSrc(rawUrl?: string, mimeType?: string) {
+function useResolvedMediaSrc(rawUrl?: string, mimeType?: string, enabled = true) {
   const [state, setState] = useState<{ src: string | undefined; loading: boolean; error: boolean }>(() => {
-    if (!rawUrl) return { src: undefined, loading: false, error: false };
+    if (!rawUrl || !enabled) return { src: undefined, loading: false, error: false };
     if (!isFirestoreMediaUrl(rawUrl)) return { src: resolveMediaUrl(rawUrl), loading: false, error: false };
     return { src: undefined, loading: true, error: false };
   });
 
   useEffect(() => {
-    if (!rawUrl) {
+    if (!rawUrl || !enabled) {
       setState({ src: undefined, loading: false, error: false });
       return;
     }
@@ -125,7 +135,7 @@ function useResolvedMediaSrc(rawUrl?: string, mimeType?: string) {
     return () => {
       cancelled = true;
     };
-  }, [rawUrl, mimeType]);
+  }, [rawUrl, mimeType, enabled]);
 
   return state;
 }
@@ -162,8 +172,39 @@ const CloudVideo: React.FC<{
   controls?: boolean;
   muted?: boolean;
   preload?: 'none' | 'metadata' | 'auto';
-}> = ({ mediaUrl, mimeType, className, autoPlay, controls, muted, preload = 'metadata' }) => {
-  const { src, loading, error } = useResolvedMediaSrc(mediaUrl, mimeType);
+  lazyIfUncached?: boolean;
+}> = ({
+  mediaUrl,
+  mimeType,
+  className,
+  autoPlay,
+  controls,
+  muted,
+  preload = 'metadata',
+  lazyIfUncached = false,
+}) => {
+  const needsCacheCheck = lazyIfUncached && isFirestoreMediaUrl(mediaUrl);
+  const [cacheChecked, setCacheChecked] = useState(!needsCacheCheck);
+  const [allowFetch, setAllowFetch] = useState(!needsCacheCheck);
+
+  useEffect(() => {
+    if (!needsCacheCheck) {
+      setCacheChecked(true);
+      setAllowFetch(true);
+      return;
+    }
+    let cancelled = false;
+    void hasCachedCloudMedia(mediaUrl).then((cached) => {
+      if (cancelled) return;
+      setCacheChecked(true);
+      setAllowFetch(cached);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [mediaUrl, needsCacheCheck]);
+
+  const { src, loading, error } = useResolvedMediaSrc(mediaUrl, mimeType, allowFetch);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [dataFallbackUrl, setDataFallbackUrl] = useState<string | undefined>(undefined);
   const [videoError, setVideoError] = useState(false);
@@ -199,6 +240,12 @@ const CloudVideo: React.FC<{
     }
     setVideoError(true);
   };
+
+  if (needsCacheCheck && (!cacheChecked || !allowFetch)) {
+    return (
+      <div className="min-h-[136px] min-w-[210px] w-full bg-gradient-to-br from-slate-900/90 via-sky-950/45 to-indigo-950/65 flex items-center justify-center" />
+    );
+  }
 
   if (loading) {
     return (
@@ -328,6 +375,75 @@ function getDownloadFileName(msg: ChatMessage, mimeType: string): string {
   return `ludostar-${msg.type}-${ts}.${ext}`;
 }
 
+function formatCompactUnits(units: number): string {
+  if (units >= 10_000) return `${(units / 1000).toFixed(1)}k`;
+  if (units >= 1_000) return `${(units / 1000).toFixed(2)}k`;
+  return String(units);
+}
+
+const ReadQuotaCard: React.FC<{ quota: ReadQuotaSnapshot; compact?: boolean }> = ({
+  quota,
+  compact = false,
+}) => {
+  const isCritical = quota.exhausted || quota.remainingUnits <= 2500;
+  const isWarning = !isCritical && quota.remainingUnits <= 12000;
+  const barColor = isCritical
+    ? 'from-rose-500 to-rose-400'
+    : isWarning
+    ? 'from-amber-400 to-yellow-300'
+    : 'from-emerald-400 to-sky-400';
+  const badgeColor = isCritical
+    ? 'text-rose-200 bg-rose-500/20 border-rose-400/40'
+    : isWarning
+    ? 'text-amber-200 bg-amber-500/20 border-amber-400/40'
+    : 'text-emerald-200 bg-emerald-500/20 border-emerald-400/40';
+
+  return (
+    <div className="p-3.5 rounded-2xl liquid-glass space-y-2.5">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <Activity
+            className={`w-4 h-4 shrink-0 ${
+              isCritical ? 'text-rose-300' : isWarning ? 'text-amber-300' : 'text-emerald-300'
+            }`}
+          />
+          <span className="text-xs font-semibold text-white truncate">
+            Daily Read Units Left
+          </span>
+        </div>
+        <span
+          className={`px-2.5 py-0.5 rounded-full border font-mono-num text-[11px] font-bold shrink-0 ${badgeColor}`}
+        >
+          {quota.exhausted ? '0 left' : `${quota.remainingUnits.toLocaleString()} left`}
+        </span>
+      </div>
+
+      <div className="w-full h-2 rounded-full bg-white/10 overflow-hidden">
+        <div
+          className={`h-full rounded-full bg-gradient-to-r ${barColor} transition-all duration-300`}
+          style={{ width: `${Math.max(quota.exhausted ? 0 : 2, quota.percentLeft)}%` }}
+        />
+      </div>
+
+      <div className="flex items-center justify-between text-[10px] text-slate-300/85 font-mono-num gap-2">
+        <span>
+          Used: {quota.totalUsedUnits.toLocaleString()} / {quota.limit.toLocaleString()}
+          {quota.backgroundUsedUnits > 0 ? ` (Bg: ${quota.backgroundUsedUnits.toLocaleString()})` : ''}
+        </span>
+        <span className="text-sky-200 shrink-0">
+          Resets in {quota.resetCountdownLabel} ({quota.localResetTimeLabel})
+        </span>
+      </div>
+
+      {!compact && (
+        <p className="text-[10px] text-slate-300/75 leading-relaxed">
+          Media auto-compresses (photos 960px, videos 540px) &amp; caches on device to save read units. Limit is shared across active devices on the project.
+        </p>
+      )}
+    </div>
+  );
+};
+
 export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
   guestId,
   onExitToLudo,
@@ -412,6 +528,13 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
   const [versityMode, setVersityMode] = useState<boolean>(() => isVersityModeEnabled());
   const [pinNotice, setPinNotice] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
+  const [readQuota, setReadQuota] = useState<ReadQuotaSnapshot>(() => getReadQuotaSnapshot());
+  const [refreshingCounts, setRefreshingCounts] = useState(false);
+
+  useEffect(() => {
+    setReadQuota(getReadQuotaSnapshot());
+    return subscribeReadQuota(setReadQuota);
+  }, []);
 
   const toggleVersityMode = () => {
     const next = !versityMode;
@@ -507,6 +630,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
 
   // Gallery upload & Voice recording state
   const [uploadingMedia, setUploadingMedia] = useState(false);
+  const [uploadingStatusText, setUploadingStatusText] = useState<string | null>(null);
   const [mediaError, setMediaError] = useState<string | null>(null);
   const [isRecordingVoice, setIsRecordingVoice] = useState(false);
   const [voiceSeconds, setVoiceSeconds] = useState(0);
@@ -650,7 +774,9 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
         if (cancelled) return;
         setRoomCode('');
         setJoinedRoom(false);
-        if (err instanceof Error && err.message.includes('is full')) {
+        if (isQuotaExceededError(err)) {
+          setJoinError(formatFirestoreErrorMessage(err));
+        } else if (err instanceof Error && err.message.includes('is full')) {
           setJoinError(err.message);
         } else {
           setJoinError('Could not reconnect automatically. Tap Open on your saved channel.');
@@ -669,15 +795,15 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Fetch member counts for saved channels when on the Join Channel screen
-  useEffect(() => {
-    if (joinedRoom || restoringChannel || savedChannels.length === 0) return;
-    let cancelled = false;
-    const loadCounts = async () => {
+  // Manual channel slot refresh so Join screen doesn't burn Firestore read units automatically on every open
+  const refreshSavedChannelCounts = useCallback(async () => {
+    if (savedChannels.length === 0 || refreshingCounts) return;
+    setRefreshingCounts(true);
+    try {
       const entries = await Promise.all(
-        savedChannels.map(async (code) => {
+        savedChannels.slice(0, 3).map(async (code) => {
           try {
-            const info = await checkCloudChannelCapacity(code, effectiveGuestId);
+            const info = await checkCloudChannelCapacity(code, effectiveGuestId, true);
             return [
               code,
               {
@@ -691,18 +817,15 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
           }
         })
       );
-      if (cancelled) return;
       const next: Record<string, { memberCount: number; maxMembers: number; isFull: boolean }> = {};
       for (const item of entries) {
         if (item) next[item[0]] = item[1];
       }
       setChannelCounts(next);
-    };
-    void loadCounts();
-    return () => {
-      cancelled = true;
-    };
-  }, [joinedRoom, restoringChannel, savedChannels, effectiveGuestId]);
+    } finally {
+      setRefreshingCounts(false);
+    }
+  }, [savedChannels, refreshingCounts, effectiveGuestId]);
 
   // Lock chat shell height to visualViewport so mobile keyboard & scrolling never push header/online status or composer off-screen
   useEffect(() => {
@@ -886,8 +1009,10 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
         }
         setMessages(list);
       },
-      onError: () => {
-        // Keep cached UI intact on transient offline/network interruptions
+      onError: (err) => {
+        if (isQuotaExceededError(err)) {
+          setMediaError(formatFirestoreErrorMessage(err));
+        }
       },
     });
 
@@ -1092,7 +1217,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     try {
       await saveCloudMessage({ channelCode: roomCode, message: msg });
     } catch (err) {
-      setMediaError(err instanceof Error ? err.message : 'Could not save message to cloud.');
+      setMediaError(formatFirestoreErrorMessage(err, 'Could not save message to cloud.'));
     }
 
     // Best-effort server push trigger (ignored cleanly if backend isn't running)
@@ -1305,18 +1430,41 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     const normalizedMime = normalizePlayableMimeType(file.type || fallbackMime);
     setMediaError(null);
     setUploadingMedia(true);
+    setUploadingStatusText(isVideo ? 'Compressing video...' : 'Compressing photo...');
     try {
+      let finalBlob: Blob = file;
+      let finalMime = normalizedMime;
+      let finalDurationSec: number | undefined;
+
+      if (isImage) {
+        const compressed = await compressImageBlob(file, 960, 0.72);
+        finalBlob = compressed.blob;
+        finalMime = compressed.mimeType;
+      } else if (isVideo) {
+        const compressed = await compressVideoBlobIfNeeded(file, normalizedMime, {
+          maxLongSide: 540,
+          videoBitsPerSecond: 500_000,
+          minBytesToCompress: 1_300_000,
+        });
+        finalBlob = compressed.blob;
+        finalMime = compressed.mimeType;
+        finalDurationSec = compressed.durationSec;
+      }
+
+      setUploadingStatusText('Sending...');
       await handleSendCameraMedia({
         kind: isVideo ? 'video' : 'photo',
-        blob: file,
-        mimeType: normalizedMime,
+        blob: finalBlob,
+        mimeType: finalMime,
         caption: '',
         vanish: vanishMode,
+        durationSec: finalDurationSec,
       });
     } catch (err) {
       setMediaError(err instanceof Error ? err.message : 'Failed to send media.');
     } finally {
       setUploadingMedia(false);
+      setUploadingStatusText(null);
     }
   };
 
@@ -1652,7 +1800,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     setJoinError(null);
     setJoiningChannel(true);
     try {
-      const info = await checkCloudChannelCapacity(code, effectiveGuestId);
+      const info = await checkCloudChannelCapacity(code, effectiveGuestId, true);
       if (info.isFull) {
         setJoinError(
           `Channel ${code} is full (${info.memberCount}/${info.maxMembers} people). Leave or try another code.`
@@ -1680,7 +1828,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
       setVanishTimerSec(joined.vanishTimerSec);
       setJoinedRoom(true);
     } catch (err) {
-      setJoinError(err instanceof Error ? err.message : 'Could not join channel.');
+      setJoinError(formatFirestoreErrorMessage(err, 'Could not join channel.'));
     } finally {
       setJoiningChannel(false);
     }
@@ -1727,7 +1875,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
       setMembers((prev) => prev.filter((m) => m.guestId !== target.guestId));
       setKickTarget(null);
     } catch (err) {
-      setMediaError(err instanceof Error ? err.message : 'Could not remove member.');
+      setMediaError(formatFirestoreErrorMessage(err, 'Could not remove member.'));
     } finally {
       setKickingMember(false);
     }
@@ -1877,7 +2025,15 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
             <div className="pt-3 border-t border-white/15 space-y-2">
               <div className="flex items-center justify-between text-[11px] text-slate-300/80 font-semibold">
                 <span>Saved Channels</span>
-                <span>Max {MAX_CHANNEL_MEMBERS} people</span>
+                <button
+                  type="button"
+                  disabled={refreshingCounts}
+                  onClick={() => void refreshSavedChannelCounts()}
+                  className="inline-flex items-center gap-1 text-sky-300 hover:text-sky-200 disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3 h-3 ${refreshingCounts ? 'animate-spin' : ''}`} />
+                  <span>{refreshingCounts ? 'Checking...' : 'Check Slots'}</span>
+                </button>
               </div>
               <div className="space-y-2 max-h-36 overflow-y-auto no-scrollbar">
                 {savedChannels.map((code) => {
@@ -1930,6 +2086,8 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
               </div>
             </div>
           )}
+
+          <ReadQuotaCard quota={readQuota} compact />
         </form>
       </div>
     );
@@ -2152,14 +2310,35 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
             })}
         </div>
 
-        <div className="shrink-0 flex items-center gap-2 pl-2 border-l border-white/15">
+        <div className="shrink-0 flex items-center gap-1.5 pl-2 border-l border-white/15">
+          <button
+            type="button"
+            onClick={() => {
+              setNicknameInput(guestName);
+              setNicknameSavedMsg(null);
+              setShowSettingsModal(true);
+            }}
+            title={`Est. ${readQuota.remainingUnits.toLocaleString()} / ${readQuota.limit.toLocaleString()} read units left today`}
+            className={`px-2 h-7 rounded-full border font-mono-num text-[10px] font-bold flex items-center gap-1 whitespace-nowrap shrink-0 transition active:scale-95 ${
+              readQuota.exhausted || readQuota.remainingUnits <= 2500
+                ? 'bg-rose-500/25 border-rose-400/45 text-rose-200'
+                : readQuota.remainingUnits <= 12000
+                ? 'bg-amber-500/20 border-amber-400/40 text-amber-200'
+                : 'liquid-glass-pill text-emerald-200'
+            }`}
+          >
+            <Activity className="w-2.5 h-2.5 shrink-0" />
+            <span>
+              {readQuota.exhausted ? '0 left' : `${formatCompactUnits(readQuota.remainingUnits)} left`}
+            </span>
+          </button>
           <span className="text-[11px] font-mono-num text-slate-300">
             {members.length}/{MAX_CHANNEL_MEMBERS}
           </span>
           <button
             type="button"
             onClick={() => setShowLeaveModal(true)}
-            className="flex items-center gap-1 px-3 h-7 rounded-full bg-rose-500/25 border border-rose-400/35 hover:bg-rose-500/35 text-[11px] font-semibold text-rose-100 whitespace-nowrap shrink-0 transition"
+            className="flex items-center gap-1 px-2.5 h-7 rounded-full bg-rose-500/25 border border-rose-400/35 hover:bg-rose-500/35 text-[11px] font-semibold text-rose-100 whitespace-nowrap shrink-0 transition"
           >
             <LogOut className="w-3 h-3" />
             <span>Leave</span>
@@ -2468,21 +2647,22 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                     }`}
                   >
                     {quotedReplyBlock && <div className="px-2.5 pt-2.5">{quotedReplyBlock}</div>}
-                    <div className="relative">
+                    <div className="relative bg-black/35">
                       {m.type === 'photo' ? (
                         <CloudPhoto
                           mediaUrl={m.mediaUrl}
                           mimeType={m.mimeType}
                           alt={m.caption || 'Photo snap'}
-                          className="max-h-72 w-full object-cover"
+                          className="max-h-80 w-full object-contain"
                         />
                       ) : (
-                        <div className="relative min-h-[120px] min-w-[180px] bg-black/40">
+                        <div className="relative min-h-[120px] min-w-[180px] bg-black/40 flex items-center justify-center">
                           <CloudVideo
                             mediaUrl={m.mediaUrl}
                             mimeType={m.mimeType}
                             muted
-                            className="max-h-72 w-full object-cover"
+                            lazyIfUncached
+                            className="max-h-80 w-full object-contain"
                           />
                           <div className="absolute inset-0 bg-black/25 flex items-center justify-center pointer-events-none">
                             <div className="px-3.5 py-2 rounded-full liquid-glass-pill text-xs font-bold text-white flex items-center gap-1.5">
@@ -2558,6 +2738,14 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
           <button type="button" onClick={() => setDownloadNotice(null)} className="shrink-0 p-1">
             <X className="w-4 h-4" />
           </button>
+        </div>
+      )}
+
+      {/* Media Compression / Upload Progress Banner */}
+      {uploadingMedia && uploadingStatusText && (
+        <div className="shrink-0 relative z-20 mx-3 mb-1.5 px-3.5 py-2 rounded-2xl liquid-glass border border-sky-300/35 text-sky-100 text-xs flex items-center gap-2 shadow-lg max-w-3xl sm:mx-auto sm:w-full">
+          <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-300 shrink-0" />
+          <span>{uploadingStatusText}</span>
         </div>
       )}
 
@@ -3299,6 +3487,8 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                 <X className="w-4 h-4" />
               </button>
             </div>
+
+            <ReadQuotaCard quota={readQuota} />
 
             <form onSubmit={(e) => void handleSaveNickname(e)} className="space-y-2">
               <label className="block text-xs font-semibold text-slate-200">

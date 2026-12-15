@@ -1,14 +1,19 @@
 import {
   doc,
-  getDoc,
   onSnapshot,
   runTransaction,
   serverTimestamp,
   updateDoc,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../firebase';
+import { db, handleFirestoreError, isQuotaExceededError, OperationType } from '../firebase';
 import { LudoRoomPlayer, PlayerColor } from '../types';
 import { normalizeChannelCode, sanitizeDeviceGuestId } from './cloudChat';
+import {
+  estimateDocReadUnits,
+  estimateJsonByteSize,
+  markDailyQuotaExhausted,
+  recordFirestoreReadUnits,
+} from './quotaTracker';
 
 const LUDO_COLOR_POOL: PlayerColor[] = ['red', 'yellow', 'green', 'blue'];
 
@@ -102,6 +107,9 @@ export async function joinCloudLudoRoom(params: {
   try {
     const result = await runTransaction(db, async (tx) => {
       const snap = await tx.get(roomRef);
+      recordFirestoreReadUnits(
+        snap.exists() ? estimateDocReadUnits(estimateJsonByteSize(snap.data())) : 1
+      );
 
       if (!snap.exists()) {
         const firstPlayer: LudoRoomPlayer = {
@@ -232,6 +240,11 @@ export function subscribeCloudLudoRoom(
   return onSnapshot(
     doc(db, 'ludoRooms', code),
     (snap) => {
+      if (!snap.metadata.fromCache && !snap.metadata.hasPendingWrites) {
+        recordFirestoreReadUnits(
+          snap.exists() ? estimateDocReadUnits(estimateJsonByteSize(snap.data())) : 1
+        );
+      }
       if (!snap.exists()) return;
       const d = snap.data();
       const players = sanitizePlayers(d.players);
@@ -270,6 +283,9 @@ export function subscribeCloudLudoRoom(
       });
     },
     (err) => {
+      if (isQuotaExceededError(err)) {
+        markDailyQuotaExhausted();
+      }
       onError?.(err);
     }
   );
@@ -284,9 +300,6 @@ export async function syncCloudLudoSnapshot(
   const path = `ludoRooms/${code}`;
   try {
     const ref = doc(db, 'ludoRooms', code);
-    const existsSnap = await getDoc(ref);
-    if (!existsSnap.exists()) return;
-
     await updateDoc(ref, {
       tokens: sanitizeTokens(snapshot.tokens),
       turnIndex: Math.max(0, Math.min(10, Math.floor(snapshot.turnIndex))),
@@ -300,6 +313,10 @@ export async function syncCloudLudoSnapshot(
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
+    const msg = error instanceof Error ? error.message.toLowerCase() : String(error || '').toLowerCase();
+    if (msg.includes('no document to update') || msg.includes('not-found')) {
+      return;
+    }
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }

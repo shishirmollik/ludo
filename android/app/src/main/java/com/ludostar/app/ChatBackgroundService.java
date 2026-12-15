@@ -30,12 +30,16 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TimeZone;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -59,6 +63,7 @@ public class ChatBackgroundService extends Service {
     private final Map<String, Boolean> memberOnlineCache = new HashMap<>();
     private boolean membersInitialized = false;
     private int pollTick = 0;
+    private volatile long quotaBackoffUntilMs = 0L;
 
     @Override
     public void onCreate() {
@@ -238,7 +243,7 @@ public class ChatBackgroundService extends Service {
             return;
         }
         scheduler = Executors.newSingleThreadScheduledExecutor();
-        scheduler.scheduleWithFixedDelay(this::pollOnceSafe, 1L, 4L, TimeUnit.SECONDS);
+        scheduler.scheduleWithFixedDelay(this::pollOnceSafe, 5L, 60L, TimeUnit.SECONDS);
     }
 
     private synchronized void stopPolling() {
@@ -264,6 +269,19 @@ public class ChatBackgroundService extends Service {
             return;
         }
 
+        long now = System.currentTimeMillis();
+        if (now < quotaBackoffUntilMs) {
+            return;
+        }
+
+        boolean activityActive = prefs.getBoolean("activityActive", false);
+        boolean inActiveChat = prefs.getBoolean("inActiveChat", false);
+        boolean activelyViewingChat = activityActive && inActiveChat;
+        // Foreground WebView onSnapshot already handles real-time updates while actively viewing chat
+        if (activelyViewingChat) {
+            return;
+        }
+
         String roomCode = prefs.getString("roomCode", "").trim();
         String guestId = prefs.getString("guestId", "").trim();
         String projectId = prefs.getString("firestoreProjectId", DEFAULT_PROJECT_ID);
@@ -271,24 +289,20 @@ public class ChatBackgroundService extends Service {
         String apiKey = prefs.getString("firestoreApiKey", DEFAULT_API_KEY);
         if (roomCode.isEmpty() || apiKey.isEmpty()) return;
 
-        long now = System.currentTimeMillis();
         long lastNotifiedMs = prefs.getLong("lastNotifiedMs", 0L);
         if (lastNotifiedMs <= 0L) {
-            lastNotifiedMs = now - 3000L;
+            lastNotifiedMs = now;
             prefs.edit().putLong("lastNotifiedMs", lastNotifiedMs).apply();
         }
-        long sinceMs = Math.max(1L, lastNotifiedMs - 15000L);
+        long sinceMs = lastNotifiedMs;
 
-        boolean activityActive = prefs.getBoolean("activityActive", false);
-        boolean inActiveChat = prefs.getBoolean("inActiveChat", false);
-        boolean activelyViewingChat = activityActive && inActiveChat;
         boolean panelNotification = prefs.getBoolean("panelNotification", true);
         boolean chatPreview = prefs.getBoolean("chatPreview", true);
         boolean discreetMode = prefs.getBoolean("discreetMode", false);
         boolean vibration = prefs.getBoolean("vibration", true);
         boolean notifyOnline = prefs.getBoolean("notifyOnline", true);
 
-        // 1. Poll recent messages from Firestore REST API
+        // 1. Poll strictly newer messages from Firestore REST API (every 60s while backgrounded)
         pollMessages(
             prefs,
             projectId,
@@ -298,23 +312,24 @@ public class ChatBackgroundService extends Service {
             guestId,
             sinceMs,
             lastNotifiedMs,
-            activelyViewingChat,
+            false,
             panelNotification,
             chatPreview,
             discreetMode,
             vibration
         );
 
-        // 2. Poll partner online presence every ~12 seconds
+        // 2. Poll partner online presence only every ~20 minutes while backgrounded
         pollTick++;
-        if (notifyOnline && panelNotification && !discreetMode && pollTick % 3 == 0) {
+        if (notifyOnline && panelNotification && !discreetMode && pollTick % 20 == 0) {
             pollMembersOnline(
+                prefs,
                 projectId,
                 databaseId,
                 apiKey,
                 roomCode,
                 guestId,
-                activelyViewingChat,
+                false,
                 vibration
             );
         }
@@ -369,7 +384,7 @@ public class ChatBackgroundService extends Service {
                         .put("direction", "ASCENDING")
                 )
             );
-            structuredQuery.put("limit", 15);
+            structuredQuery.put("limit", 3);
             queryBody.put("structuredQuery", structuredQuery);
 
             URL url = new URL(endpoint);
@@ -386,11 +401,20 @@ public class ChatBackgroundService extends Service {
             }
 
             int status = conn.getResponseCode();
-            if (status < 200 || status >= 300) return;
+            if (status == 429 || status == 403) {
+                markBgQuotaExhaustedToday(prefs);
+                quotaBackoffUntilMs = System.currentTimeMillis() + (15L * 60L * 1000L);
+                return;
+            }
+            if (status < 200 || status >= 300) {
+                recordBgReadUnits(prefs, 1);
+                return;
+            }
 
             String rawJson = readStream(conn.getInputStream());
             JSONArray results = new JSONArray(rawJson);
 
+            int readUnits = 0;
             Set<String> notifiedIds = loadNotifiedIds(prefs);
             long newestMs = lastNotifiedMs;
             boolean idsChanged = false;
@@ -400,6 +424,7 @@ public class ChatBackgroundService extends Service {
                 if (row == null) continue;
                 JSONObject doc = row.optJSONObject("document");
                 if (doc == null) continue;
+                readUnits += Math.max(1, (int) Math.ceil(doc.toString().length() / 4096.0));
                 JSONObject fields = doc.optJSONObject("fields");
                 if (fields == null) continue;
 
@@ -466,6 +491,7 @@ public class ChatBackgroundService extends Service {
             if (newestMs > lastNotifiedMs || idsChanged) {
                 saveNotifiedState(prefs, newestMs, notifiedIds);
             }
+            recordBgReadUnits(prefs, Math.max(1, readUnits));
         } catch (Exception ignored) {
             // Keep polling quietly on offline/network interruptions
         } finally {
@@ -474,6 +500,7 @@ public class ChatBackgroundService extends Service {
     }
 
     private void pollMembersOnline(
+        SharedPreferences prefs,
         String projectId,
         String databaseId,
         String apiKey,
@@ -490,7 +517,7 @@ public class ChatBackgroundService extends Service {
                 "https://firestore.googleapis.com/v1/projects/" + projectId
                     + "/databases/" + databaseId
                     + "/documents/channels/" + encodedRoom
-                    + "/members?pageSize=10&key=" + encodedKey;
+                    + "/members?pageSize=3&key=" + encodedKey;
 
             conn = (HttpURLConnection) new URL(endpoint).openConnection();
             conn.setRequestMethod("GET");
@@ -498,11 +525,23 @@ public class ChatBackgroundService extends Service {
             conn.setReadTimeout(7000);
 
             int status = conn.getResponseCode();
-            if (status < 200 || status >= 300) return;
+            if (status == 429 || status == 403) {
+                markBgQuotaExhaustedToday(prefs);
+                quotaBackoffUntilMs = System.currentTimeMillis() + (15L * 60L * 1000L);
+                return;
+            }
+            if (status < 200 || status >= 300) {
+                recordBgReadUnits(prefs, 1);
+                return;
+            }
 
             JSONObject res = new JSONObject(readStream(conn.getInputStream()));
             JSONArray docs = res.optJSONArray("documents");
-            if (docs == null) return;
+            if (docs == null) {
+                recordBgReadUnits(prefs, 1);
+                return;
+            }
+            recordBgReadUnits(prefs, Math.max(1, docs.length()));
 
             for (int i = 0; i < docs.length(); i++) {
                 JSONObject doc = docs.optJSONObject(i);
@@ -664,6 +703,36 @@ public class ChatBackgroundService extends Service {
     private static boolean getBoolField(JSONObject fields, String key) {
         JSONObject obj = fields.optJSONObject(key);
         return obj != null && obj.optBoolean("booleanValue", false);
+    }
+
+    public static String getCurrentPacificDateKey() {
+        SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
+        sdf.setTimeZone(TimeZone.getTimeZone("America/Los_Angeles"));
+        return sdf.format(new Date());
+    }
+
+    private static void recordBgReadUnits(SharedPreferences prefs, int units) {
+        if (units <= 0) return;
+        String today = getCurrentPacificDateKey();
+        String storedDate = prefs.getString("bgQuotaPtDate", "");
+        int current = today.equals(storedDate) ? prefs.getInt("bgReadUnitsToday", 0) : 0;
+        boolean exhausted = today.equals(storedDate) && prefs.getBoolean("bgQuotaExhaustedToday", false);
+        prefs.edit()
+            .putString("bgQuotaPtDate", today)
+            .putInt("bgReadUnitsToday", current + units)
+            .putBoolean("bgQuotaExhaustedToday", exhausted)
+            .apply();
+    }
+
+    private static void markBgQuotaExhaustedToday(SharedPreferences prefs) {
+        String today = getCurrentPacificDateKey();
+        String storedDate = prefs.getString("bgQuotaPtDate", "");
+        int current = today.equals(storedDate) ? prefs.getInt("bgReadUnitsToday", 0) : 0;
+        prefs.edit()
+            .putString("bgQuotaPtDate", today)
+            .putInt("bgReadUnitsToday", current)
+            .putBoolean("bgQuotaExhaustedToday", true)
+            .apply();
     }
 
     private static String readStream(InputStream is) throws Exception {

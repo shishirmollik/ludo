@@ -16,8 +16,14 @@ import {
   updateDoc,
   writeBatch,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../firebase';
+import { db, handleFirestoreError, isQuotaExceededError, OperationType } from '../firebase';
 import { ChatMember, ChatMessage } from '../types';
+import {
+  estimateDocReadUnits,
+  estimateJsonByteSize,
+  markDailyQuotaExhausted,
+  recordFirestoreReadUnits,
+} from './quotaTracker';
 
 export const MAX_CHANNEL_MEMBERS = 3;
 const FIRESTORE_MEDIA_PREFIX = 'firestore://';
@@ -26,6 +32,82 @@ const MAX_FIRESTORE_MEDIA_BYTES = 10 * 1024 * 1024; // 10MB fallback cap
 
 const cloudMediaObjectUrlCache = new Map<string, string>();
 const cloudMediaLoadingPromises = new Map<string, Promise<string>>();
+
+const MEDIA_IDB_NAME = 'ludostar_media_cache_v1';
+const MEDIA_IDB_STORE = 'media';
+
+function openMediaCacheDb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(MEDIA_IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const dbInst = req.result;
+        if (!dbInst.objectStoreNames.contains(MEDIA_IDB_STORE)) {
+          dbInst.createObjectStore(MEDIA_IDB_STORE, { keyPath: 'mediaUrl' });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+      req.onblocked = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function readCachedMediaBlob(
+  mediaUrl: string
+): Promise<{ blob: Blob; mimeType: string } | null> {
+  const idb = await openMediaCacheDb();
+  if (!idb) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = idb.transaction(MEDIA_IDB_STORE, 'readonly');
+      const store = tx.objectStore(MEDIA_IDB_STORE);
+      const req = store.get(mediaUrl);
+      req.onsuccess = () => {
+        const val = req.result as { blob?: Blob; mimeType?: string } | undefined;
+        if (val?.blob && val.blob.size > 0) {
+          resolve({ blob: val.blob, mimeType: val.mimeType || val.blob.type || 'application/octet-stream' });
+        } else {
+          resolve(null);
+        }
+      };
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function writeCachedMediaBlob(
+  mediaUrl: string,
+  blob: Blob,
+  mimeType: string
+): Promise<void> {
+  const idb = await openMediaCacheDb();
+  if (!idb) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = idb.transaction(MEDIA_IDB_STORE, 'readwrite');
+      const store = tx.objectStore(MEDIA_IDB_STORE);
+      store.put({ mediaUrl, blob, mimeType, savedAt: Date.now() });
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+export async function hasCachedCloudMedia(mediaUrl?: string): Promise<boolean> {
+  if (!mediaUrl) return false;
+  if (!isFirestoreMediaUrl(mediaUrl)) return true;
+  if (cloudMediaObjectUrlCache.has(mediaUrl)) return true;
+  const cached = await readCachedMediaBlob(mediaUrl);
+  return Boolean(cached);
+}
 
 export function normalizeChannelCode(raw: string): string {
   return raw.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 24);
@@ -64,9 +146,16 @@ function toMillis(val: unknown): number | null {
   return null;
 }
 
+const channelCapacityCache = new Map<
+  string,
+  { fetchedAt: number; info: CloudChannelInfo }
+>();
+const CHANNEL_CACHE_TTL_MS = 120_000;
+
 export async function checkCloudChannelCapacity(
   channelCode: string,
-  guestId: string
+  guestId: string,
+  forceFresh = false
 ): Promise<CloudChannelInfo> {
   const code = normalizeChannelCode(channelCode);
   const cleanGuestId = sanitizeDeviceGuestId(guestId);
@@ -74,30 +163,44 @@ export async function checkCloudChannelCapacity(
     throw new Error('Channel code must be at least 2 characters.');
   }
 
+  const cacheKey = `${code}:${cleanGuestId}`;
+  const cached = channelCapacityCache.get(cacheKey);
+  if (!forceFresh && cached && Date.now() - cached.fetchedAt < CHANNEL_CACHE_TTL_MS) {
+    return cached.info;
+  }
+
   const path = `channels/${code}`;
   try {
     const snap = await getDoc(doc(db, 'channels', code));
+    recordFirestoreReadUnits(snap.exists() ? estimateDocReadUnits(estimateJsonByteSize(snap.data())) : 1);
     if (!snap.exists()) {
-      return {
+      const info: CloudChannelInfo = {
         channelCode: code,
         memberCount: 0,
         maxMembers: MAX_CHANNEL_MEMBERS,
         isFull: false,
         alreadyMember: false,
       };
+      channelCapacityCache.set(cacheKey, { fetchedAt: Date.now(), info });
+      return info;
     }
     const memberIds: string[] = Array.isArray(snap.data().memberIds)
       ? snap.data().memberIds.map(String)
       : [];
     const alreadyMember = memberIds.includes(cleanGuestId);
-    return {
+    const info: CloudChannelInfo = {
       channelCode: code,
       memberCount: memberIds.length,
       maxMembers: MAX_CHANNEL_MEMBERS,
       isFull: !alreadyMember && memberIds.length >= MAX_CHANNEL_MEMBERS,
       alreadyMember,
     };
+    channelCapacityCache.set(cacheKey, { fetchedAt: Date.now(), info });
+    return info;
   } catch (error) {
+    if (cached) {
+      return cached.info;
+    }
     handleFirestoreError(error, OperationType.GET, path);
   }
 }
@@ -121,6 +224,9 @@ export async function joinCloudChannel(params: {
 
   try {
     const channelSnap = await getDoc(channelRef);
+    recordFirestoreReadUnits(
+      channelSnap.exists() ? estimateDocReadUnits(estimateJsonByteSize(channelSnap.data())) : 1
+    );
     const batch = writeBatch(db);
 
     let vanishMode = false;
@@ -172,6 +278,9 @@ export async function joinCloudChannel(params: {
       } else {
         nextMembers = memberIds;
         const memberSnap = await getDoc(memberRef);
+        recordFirestoreReadUnits(
+          memberSnap.exists() ? estimateDocReadUnits(estimateJsonByteSize(memberSnap.data())) : 1
+        );
         if (memberSnap.exists()) {
           batch.update(memberRef, {
             guestName: cleanName,
@@ -219,6 +328,9 @@ export async function leaveCloudChannel(params: {
   try {
     const channelRef = doc(db, 'channels', code);
     const channelSnap = await getDoc(channelRef);
+    recordFirestoreReadUnits(
+      channelSnap.exists() ? estimateDocReadUnits(estimateJsonByteSize(channelSnap.data())) : 1
+    );
     const batch = writeBatch(db);
 
     if (channelSnap.exists()) {
@@ -369,8 +481,16 @@ export async function clearCloudMessages(channelCode: string): Promise<void> {
   const code = normalizeChannelCode(channelCode);
   const path = `channels/${code}/messages`;
   try {
-    const snap = await getDocs(query(collection(db, 'channels', code, 'messages'), limit(200)));
-    if (snap.empty) return;
+    const snap = await getDocs(query(collection(db, 'channels', code, 'messages'), limit(100)));
+    if (snap.empty) {
+      recordFirestoreReadUnits(1);
+      return;
+    }
+    let readUnits = 0;
+    snap.docs.forEach((d) => {
+      readUnits += estimateDocReadUnits(estimateJsonByteSize(d.data()));
+    });
+    recordFirestoreReadUnits(readUnits);
     const batch = writeBatch(db);
     snap.docs.forEach((d) => batch.delete(d.ref));
     await batch.commit();
@@ -477,9 +597,10 @@ export async function uploadMediaToCloud(params: {
     }
 
     const mediaUrl = `${FIRESTORE_MEDIA_PREFIX}${code}/${mediaId}`;
-    // Pre-cache locally so sender plays instantly without re-downloading
+    // Pre-cache in RAM + IndexedDB so sender and repeat opens never re-download from Firestore
     const objectUrl = URL.createObjectURL(params.blob);
     cloudMediaObjectUrlCache.set(mediaUrl, objectUrl);
+    void writeCachedMediaBlob(mediaUrl, params.blob, cleanMime);
 
     return { mediaId, mediaUrl, mimeType: cleanMime };
   } catch (error) {
@@ -521,18 +642,33 @@ export async function resolveCloudMediaUrl(
   if (inflight) return inflight;
 
   const task = (async () => {
+    const idbCached = await readCachedMediaBlob(mediaUrl);
+    if (idbCached) {
+      const normalized = new Blob([idbCached.blob], {
+        type: normalizePlayableMimeType(idbCached.mimeType || fallbackMimeType),
+      });
+      const cachedUrl = URL.createObjectURL(normalized);
+      cloudMediaObjectUrlCache.set(mediaUrl, cachedUrl);
+      return cachedUrl;
+    }
+
     const rest = mediaUrl.slice(FIRESTORE_MEDIA_PREFIX.length);
     const [rawCode, rawMediaId] = rest.split('/');
     const code = normalizeChannelCode(rawCode || '');
     const mediaId = sanitizeDeviceGuestId(rawMediaId || '');
     if (!code || !mediaId) throw new Error('Invalid cloud media URL');
 
-    const headerSnap = await getDoc(doc(db, 'channels', code, 'media', mediaId));
-    if (!headerSnap.exists()) {
-      throw new Error('Media expired or removed');
+    let mimeType = normalizePlayableMimeType(fallbackMimeType);
+    if (!fallbackMimeType) {
+      const headerSnap = await getDoc(doc(db, 'channels', code, 'media', mediaId));
+      recordFirestoreReadUnits(
+        headerSnap.exists() ? estimateDocReadUnits(estimateJsonByteSize(headerSnap.data())) : 1
+      );
+      if (!headerSnap.exists()) {
+        throw new Error('Media expired or removed');
+      }
+      mimeType = normalizePlayableMimeType(String(headerSnap.data().mimeType || 'application/octet-stream'));
     }
-    const rawHeaderMime = String(headerSnap.data().mimeType || fallbackMimeType || 'application/octet-stream');
-    const mimeType = normalizePlayableMimeType(rawHeaderMime);
 
     const chunksSnap = await getDocs(
       query(
@@ -541,16 +677,23 @@ export async function resolveCloudMediaUrl(
         limit(30)
       )
     );
+    if (chunksSnap.empty) {
+      recordFirestoreReadUnits(1);
+      throw new Error('Media expired or removed');
+    }
+    let mediaChunkReadUnits = 0;
     const partBuffers: Uint8Array[] = [];
     let totalLen = 0;
     for (const d of chunksSnap.docs) {
       const b64 = String(d.data().data || '');
+      mediaChunkReadUnits += estimateDocReadUnits(b64.length + 128);
       if (b64) {
         const arr = base64ToUint8(b64);
         partBuffers.push(arr);
         totalLen += arr.length;
       }
     }
+    recordFirestoreReadUnits(mediaChunkReadUnits);
     const combined = new Uint8Array(totalLen);
     let offset = 0;
     for (const arr of partBuffers) {
@@ -559,6 +702,7 @@ export async function resolveCloudMediaUrl(
     }
 
     const blob = new Blob([combined], { type: mimeType });
+    void writeCachedMediaBlob(mediaUrl, blob, mimeType);
     const objectUrl = URL.createObjectURL(blob);
     cloudMediaObjectUrlCache.set(mediaUrl, objectUrl);
     return objectUrl;
@@ -578,6 +722,7 @@ export async function deleteSingleCloudMedia(channelCode: string, mediaId: strin
     const chunksSnap = await getDocs(
       query(collection(db, 'channels', code, 'media', cleanMediaId, 'chunks'), limit(30))
     );
+    recordFirestoreReadUnits(Math.max(1, chunksSnap.size));
     const batch = writeBatch(db);
     chunksSnap.docs.forEach((d) => batch.delete(d.ref));
     batch.delete(doc(db, 'channels', code, 'media', cleanMediaId));
@@ -598,9 +743,25 @@ export function subscribeToChannelRealtime(
 ): () => void {
   const code = normalizeChannelCode(channelCode);
 
+  const handleSubError = (error: unknown) => {
+    if (isQuotaExceededError(error)) {
+      markDailyQuotaExhausted();
+    }
+    callbacks.onError?.(error);
+  };
+
+  let initialChannelSnap = true;
   const unsubChannel = onSnapshot(
     doc(db, 'channels', code),
     (snap) => {
+      if (!snap.metadata.hasPendingWrites && !snap.metadata.fromCache) {
+        recordFirestoreReadUnits(
+          snap.exists() ? estimateDocReadUnits(estimateJsonByteSize(snap.data())) : 1
+        );
+      } else if (initialChannelSnap) {
+        recordFirestoreReadUnits(1);
+      }
+      initialChannelSnap = false;
       if (!snap.exists()) return;
       const d = snap.data();
       callbacks.onChannelConfig({
@@ -609,14 +770,28 @@ export function subscribeToChannelRealtime(
         memberIds: Array.isArray(d.memberIds) ? d.memberIds.map(String) : [],
       });
     },
-    (error) => {
-      callbacks.onError?.(error);
-    }
+    handleSubError
   );
 
+  let initialMembersSnap = true;
   const unsubMembers = onSnapshot(
     query(collection(db, 'channels', code, 'members'), limit(10)),
     (snap) => {
+      if (!snap.metadata.fromCache) {
+        if (initialMembersSnap) {
+          recordFirestoreReadUnits(Math.max(1, snap.size));
+        } else {
+          let units = 0;
+          for (const ch of snap.docChanges()) {
+            if ((ch.type === 'added' || ch.type === 'modified') && !ch.doc.metadata.hasPendingWrites) {
+              units += estimateDocReadUnits(estimateJsonByteSize(ch.doc.data()));
+            }
+          }
+          if (units > 0) recordFirestoreReadUnits(units);
+        }
+      }
+      initialMembersSnap = false;
+
       const list: ChatMember[] = snap.docs.map((d) => {
         const data = d.data();
         const online = Boolean(data.online);
@@ -633,61 +808,79 @@ export function subscribeToChannelRealtime(
       });
       callbacks.onMembers(list);
     },
-    (error) => {
-      callbacks.onError?.(error);
-    }
+    handleSubError
   );
 
+  let initialMessagesSnap = true;
   const unsubMessages = onSnapshot(
     query(
       collection(db, 'channels', code, 'messages'),
-      orderBy('createdAtMs', 'asc'),
-      limit(150)
+      orderBy('createdAtMs', 'desc'),
+      limit(20)
     ),
     (snap) => {
-      const list: ChatMessage[] = snap.docs.map((d) => {
-        const data = d.data();
-        return {
-          id: String(data.id || d.id),
-          roomCode: code,
-          senderId: String(data.senderId || ''),
-          senderName: String(data.senderName || 'Guest'),
-          type: (data.type as ChatMessage['type']) || 'text',
-          text: typeof data.text === 'string' ? data.text : undefined,
-          mediaUrl: typeof data.mediaUrl === 'string' ? data.mediaUrl : undefined,
-          mediaId: typeof data.mediaId === 'string' ? data.mediaId : undefined,
-          mimeType: typeof data.mimeType === 'string' ? data.mimeType : undefined,
-          caption: typeof data.caption === 'string' ? data.caption : undefined,
-          durationSec: typeof data.durationSec === 'number' ? data.durationSec : undefined,
-          replyTo:
-            data.replyTo && typeof data.replyTo === 'object'
-              ? {
-                  id: String((data.replyTo as Record<string, unknown>).id || ''),
-                  senderId: String((data.replyTo as Record<string, unknown>).senderId || ''),
-                  senderName: String((data.replyTo as Record<string, unknown>).senderName || 'Guest'),
-                  type:
-                    ((data.replyTo as Record<string, unknown>).type as ChatMessage['type']) ||
-                    'text',
-                  text:
-                    typeof (data.replyTo as Record<string, unknown>).text === 'string'
-                      ? String((data.replyTo as Record<string, unknown>).text)
-                      : undefined,
-                  caption:
-                    typeof (data.replyTo as Record<string, unknown>).caption === 'string'
-                      ? String((data.replyTo as Record<string, unknown>).caption)
-                      : undefined,
-                }
-              : undefined,
-          vanish: Boolean(data.vanish),
-          createdAt: typeof data.createdAtMs === 'number' ? data.createdAtMs : Date.now(),
-          seenBy: Array.isArray(data.seenBy) ? data.seenBy.map(String) : [],
-        };
-      });
+      if (!snap.metadata.fromCache) {
+        if (initialMessagesSnap) {
+          let units = snap.empty ? 1 : 0;
+          for (const d of snap.docs) {
+            units += estimateDocReadUnits(estimateJsonByteSize(d.data()));
+          }
+          recordFirestoreReadUnits(units);
+        } else {
+          let units = 0;
+          for (const ch of snap.docChanges()) {
+            if ((ch.type === 'added' || ch.type === 'modified') && !ch.doc.metadata.hasPendingWrites) {
+              units += estimateDocReadUnits(estimateJsonByteSize(ch.doc.data()));
+            }
+          }
+          if (units > 0) recordFirestoreReadUnits(units);
+        }
+      }
+      initialMessagesSnap = false;
+
+      const list: ChatMessage[] = snap.docs
+        .map((d) => {
+          const data = d.data();
+          return {
+            id: String(data.id || d.id),
+            roomCode: code,
+            senderId: String(data.senderId || ''),
+            senderName: String(data.senderName || 'Guest'),
+            type: (data.type as ChatMessage['type']) || 'text',
+            text: typeof data.text === 'string' ? data.text : undefined,
+            mediaUrl: typeof data.mediaUrl === 'string' ? data.mediaUrl : undefined,
+            mediaId: typeof data.mediaId === 'string' ? data.mediaId : undefined,
+            mimeType: typeof data.mimeType === 'string' ? data.mimeType : undefined,
+            caption: typeof data.caption === 'string' ? data.caption : undefined,
+            durationSec: typeof data.durationSec === 'number' ? data.durationSec : undefined,
+            replyTo:
+              data.replyTo && typeof data.replyTo === 'object'
+                ? {
+                    id: String((data.replyTo as Record<string, unknown>).id || ''),
+                    senderId: String((data.replyTo as Record<string, unknown>).senderId || ''),
+                    senderName: String((data.replyTo as Record<string, unknown>).senderName || 'Guest'),
+                    type:
+                      ((data.replyTo as Record<string, unknown>).type as ChatMessage['type']) ||
+                      'text',
+                    text:
+                      typeof (data.replyTo as Record<string, unknown>).text === 'string'
+                        ? String((data.replyTo as Record<string, unknown>).text)
+                        : undefined,
+                    caption:
+                      typeof (data.replyTo as Record<string, unknown>).caption === 'string'
+                        ? String((data.replyTo as Record<string, unknown>).caption)
+                        : undefined,
+                  }
+                : undefined,
+            vanish: Boolean(data.vanish),
+            createdAt: typeof data.createdAtMs === 'number' ? data.createdAtMs : Date.now(),
+            seenBy: Array.isArray(data.seenBy) ? data.seenBy.map(String) : [],
+          };
+        })
+        .reverse();
       callbacks.onMessages(list);
     },
-    (error) => {
-      callbacks.onError?.(error);
-    }
+    handleSubError
   );
 
   return () => {

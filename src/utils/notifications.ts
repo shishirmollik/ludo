@@ -12,6 +12,8 @@ export interface LudoAndroidBridgeApi {
   appendMediaSaveChunk?: (saveId: string, base64Chunk: string) => boolean;
   cancelMediaSave?: (saveId: string) => void;
   finishMediaSave?: (saveId: string, fileName: string, mimeType: string) => string;
+  getBackgroundReadUnitsToday?: (ptDate: string) => number;
+  isBackgroundQuotaExhaustedToday?: (ptDate: string) => boolean;
 }
 
 declare global {
