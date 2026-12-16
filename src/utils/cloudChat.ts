@@ -393,13 +393,59 @@ export async function updateCloudMemberTyping(params: {
   const code = normalizeChannelCode(params.channelCode);
   const cleanGuestId = sanitizeDeviceGuestId(params.guestId);
   if (!code || !cleanGuestId) return;
+  const typingUntilMs = params.isTyping ? Math.floor(Date.now() + 5500) : 0;
+
+  const commitViaRest = async () => {
+    const projectId = firebaseConfig.projectId;
+    const databaseId = firebaseConfig.firestoreDatabaseId || '(default)';
+    const apiKey = firebaseConfig.apiKey;
+    const baseDocPath = `projects/${projectId}/databases/${databaseId}/documents`;
+    const commitUrl = `https://firestore.googleapis.com/v1/${baseDocPath}:commit?key=${encodeURIComponent(
+      apiKey
+    )}`;
+    await fetch(commitUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        writes: [
+          {
+            update: {
+              name: `${baseDocPath}/channels/${code}/members/${cleanGuestId}`,
+              fields: {
+                online: { booleanValue: true },
+                typingUntilMs: { integerValue: String(typingUntilMs) },
+              },
+            },
+            updateMask: { fieldPaths: ['online', 'typingUntilMs'] },
+            currentDocument: { exists: true },
+            updateTransforms: [
+              { fieldPath: 'lastSeenAt', setToServerValue: 'REQUEST_TIME' },
+            ],
+          },
+        ],
+      }),
+    });
+  };
+
   try {
-    await updateDoc(doc(db, 'channels', code, 'members', cleanGuestId), {
-      typingUntilMs: params.isTyping ? Date.now() + 5200 : 0,
+    const sdkPromise = updateDoc(doc(db, 'channels', code, 'members', cleanGuestId), {
+      online: true,
+      typingUntilMs,
       lastSeenAt: serverTimestamp(),
     });
+    const timedOut = await Promise.race([
+      sdkPromise.then(() => false),
+      new Promise<boolean>((resolve) => window.setTimeout(() => resolve(true), 1200)),
+    ]);
+    if (timedOut) {
+      await commitViaRest();
+    }
   } catch {
-    // ignore transient typing sync errors
+    try {
+      await commitViaRest();
+    } catch {
+      // ignore transient typing sync errors
+    }
   }
 }
 

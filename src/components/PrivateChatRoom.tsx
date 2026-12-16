@@ -399,15 +399,14 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     return Array.from(new Set(list));
   })();
 
+  const initialSavedRoom = saved.roomCode ? normalizeChannelCode(String(saved.roomCode)) : '';
   const initialSavedName =
     typeof saved.guestName === 'string' ? saved.guestName.trim().slice(0, 24) : '';
 
   const [guestName, setGuestName] = useState<string>(initialSavedName);
   const [joinNickname, setJoinNickname] = useState<string>(initialSavedName);
   const [roomCode, setRoomCode] = useState<string>('');
-  const [roomCodeInput, setRoomCodeInput] = useState<string>(
-    saved.roomCode ? normalizeChannelCode(String(saved.roomCode)) : ''
-  );
+  const [roomCodeInput, setRoomCodeInput] = useState<string>(initialSavedRoom);
   const [savedChannels, setSavedChannels] = useState<string[]>(initialChannels);
   const [channelCounts, setChannelCounts] = useState<
     Record<string, { memberCount: number; maxMembers: number; isFull: boolean }>
@@ -570,13 +569,15 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
   const voiceDiscardedRef = useRef(false);
   const voiceSecondsRef = useRef(0);
 
-  // Persist nickname, joined channel & preferences locally across app closes
+  // Persist nickname, joined channel & preferences locally across app closes (never wipe roomCode during startup restore)
   useEffect(() => {
+    const persistedRoom =
+      roomCode || (restoringChannel ? initialSavedRoom : '') || (joinedRoom ? roomCode : '');
     localStorage.setItem(
       CHAT_PROFILE_KEY,
       JSON.stringify({
         guestName,
-        roomCode,
+        roomCode: persistedRoom,
         savedChannels,
         vanishTimerSec,
         notifEnabled,
@@ -592,6 +593,9 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
   }, [
     guestName,
     roomCode,
+    restoringChannel,
+    initialSavedRoom,
+    joinedRoom,
     savedChannels,
     vanishTimerSec,
     notifEnabled,
@@ -613,7 +617,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     const recentMsgIds = messagesRef.current.slice(-30).map((m) => m.id);
     const activeBgRoom = joinedRoom
       ? roomCode
-      : roomCode || savedChannels[0] || '';
+      : roomCode || initialSavedRoom || savedChannels[0] || '';
     syncNativeNotificationConfig({
       enabled: notifEnabled,
       alwaysOn247,
@@ -873,8 +877,8 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
           for (const m of list) {
             if (m.guestId === effectiveGuestId) continue;
             const wasOnline = prevOnlineByMember.get(m.guestId);
-            if (wasOnline === false && m.online) {
-              soundFX.playMessageChime();
+            if ((wasOnline === false || wasOnline === undefined) && m.online) {
+              soundFX.playMessageChime(true);
               if (prefs.vibrationEnabled && typeof navigator !== 'undefined' && navigator.vibrate) {
                 navigator.vibrate([120, 60, 120]);
               }
@@ -967,7 +971,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
             });
 
             if (prefs.notifEnabled) {
-              soundFX.playMessageChime();
+              soundFX.playMessageChime(true);
               if (prefs.vibrationEnabled && typeof navigator !== 'undefined' && navigator.vibrate) {
                 navigator.vibrate([120, 60, 120]);
               }
@@ -1267,7 +1271,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
 
     if (active && roomCode) {
       const now = Date.now();
-      if (!cloudTypingActiveRef.current || now - lastCloudTypingSentAtRef.current >= 2200) {
+      if (!cloudTypingActiveRef.current || now - lastCloudTypingSentAtRef.current >= 1600) {
         lastCloudTypingSentAtRef.current = now;
         cloudTypingActiveRef.current = true;
         void updateCloudMemberTyping({
@@ -1288,7 +1292,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
             isTyping: false,
           });
         }
-      }, 2200);
+      }, 2400);
     } else if (!active && roomCode && cloudTypingActiveRef.current) {
       cloudTypingActiveRef.current = false;
       void updateCloudMemberTyping({
@@ -1951,7 +1955,24 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
 
     if (codeToLeave) {
       await leaveCloudChannel({ guestId: effectiveGuestId, channelCode: codeToLeave }).catch(() => {});
-      setSavedChannels((prev) => prev.filter((c) => c !== codeToLeave));
+      const remainingChannels = savedChannels.filter((c) => c !== codeToLeave);
+      setSavedChannels(remainingChannels);
+      if (isLeavingActive && isNativeAndroid()) {
+        syncNativeNotificationConfig({
+          enabled: notifEnabled,
+          alwaysOn247,
+          panelNotification,
+          chatPreview,
+          discreetMode,
+          vibration: vibrationEnabled,
+          notifyOnline,
+          roomCode: remainingChannels[0] || '',
+          explicitClearRoom: remainingChannels.length === 0,
+          guestId: effectiveGuestId,
+          guestName: guestName.trim() || 'Guest',
+          inActiveChat: false,
+        });
+      }
       setChannelCounts((prev) => {
         if (!prev[codeToLeave]) return prev;
         const next = { ...prev };
@@ -2872,6 +2893,20 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
         onChange={(e) => void handleGalleryFileSelected(e)}
         className="hidden"
       />
+
+      {/* Live Typing Pill Pinned Above Composer (always visible even if scrolled up) */}
+      {typingNames.length > 0 && (
+        <div className="shrink-0 relative z-20 px-3 pt-1 max-w-3xl w-full mx-auto">
+          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full liquid-glass-pill text-xs text-sky-200 italic">
+            <span className="w-1.5 h-1.5 rounded-full bg-sky-300 animate-pulse" />
+            <span>
+              {typingNames.length === 1
+                ? `${typingNames[0]} is typing...`
+                : `${typingNames.join(' & ')} are typing...`}
+            </span>
+          </div>
+        </div>
+      )}
 
       {/* Replying-To Frosted Banner Locked Above Composer */}
       {replyingTo && (

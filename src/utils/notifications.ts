@@ -33,6 +33,7 @@ export interface NativeNotificationSyncConfig {
   vibration: boolean;
   notifyOnline: boolean;
   roomCode: string;
+  explicitClearRoom?: boolean;
   guestId: string;
   guestName: string;
   inActiveChat?: boolean;

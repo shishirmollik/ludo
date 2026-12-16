@@ -99,8 +99,8 @@ export const GlobalChatNotifier: React.FC<GlobalChatNotifierProps> = ({
             if (!memberId || memberId === cleanGuestId) continue;
             const online = Boolean(data.online);
             const wasOnline = prevOnline.get(memberId);
-            if (wasOnline === false && online) {
-              soundFX.playMessageChime();
+            if ((wasOnline === false || wasOnline === undefined) && online) {
+              soundFX.playMessageChime(true);
               if (prefs.vibration && typeof navigator !== 'undefined' && navigator.vibrate) {
                 navigator.vibrate([120, 60, 120]);
               }
@@ -155,7 +155,7 @@ export const GlobalChatNotifier: React.FC<GlobalChatNotifierProps> = ({
             typeof data.createdAtMs === 'number' ? data.createdAtMs : Date.now();
           updateNativeForegroundChatState(false, createdAtMs, [msgId]);
 
-          soundFX.playMessageChime();
+          soundFX.playMessageChime(true);
           if (prefs.vibration && typeof navigator !== 'undefined' && navigator.vibrate) {
             navigator.vibrate([120, 60, 120]);
           }

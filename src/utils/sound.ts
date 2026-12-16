@@ -4,8 +4,8 @@ class SoundEngine {
   private readonly messageAudioSrc = '/assets/aistudio/meow_33b27a61.mpeg';
   public enabled = true;
 
-  private getContext(): AudioContext | null {
-    if (!this.enabled || typeof window === 'undefined') return null;
+  private getContext(force = false): AudioContext | null {
+    if ((!this.enabled && !force) || typeof window === 'undefined') return null;
     if (!this.ctx) {
       const AudioCtx =
         window.AudioContext ||
@@ -20,8 +20,15 @@ class SoundEngine {
     return this.ctx;
   }
 
-  private tone(freq: number, duration: number, type: OscillatorType = 'sine', gainVal = 0.08, delay = 0) {
-    const ctx = this.getContext();
+  private tone(
+    freq: number,
+    duration: number,
+    type: OscillatorType = 'sine',
+    gainVal = 0.08,
+    delay = 0,
+    force = false
+  ) {
+    const ctx = this.getContext(force);
     if (!ctx) return;
     const now = ctx.currentTime + delay;
     const osc = ctx.createOscillator();
@@ -67,15 +74,15 @@ class SoundEngine {
     this.tone(880, 0.14, 'sine', 0.08, 0.08);
   }
 
-  private playFallbackMessageTones() {
-    this.tone(784, 0.08, 'sine', 0.05, 0);
-    this.tone(1046.5, 0.12, 'sine', 0.06, 0.07);
+  private playFallbackMessageTones(force = false) {
+    this.tone(784, 0.08, 'sine', 0.05, 0, force);
+    this.tone(1046.5, 0.12, 'sine', 0.06, 0.07, force);
   }
 
-  playMessageChime() {
-    if (!this.enabled || typeof window === 'undefined') return;
+  playMessageChime(forceForNotification = false) {
+    if ((!this.enabled && !forceForNotification) || typeof window === 'undefined') return;
     if (typeof Audio === 'undefined') {
-      this.playFallbackMessageTones();
+      this.playFallbackMessageTones(forceForNotification);
       return;
     }
 
@@ -99,11 +106,11 @@ class SoundEngine {
       const playPromise = player.play();
       if (playPromise && typeof playPromise.catch === 'function') {
         playPromise.catch(() => {
-          this.playFallbackMessageTones();
+          this.playFallbackMessageTones(forceForNotification);
         });
       }
     } catch {
-      this.playFallbackMessageTones();
+      this.playFallbackMessageTones(forceForNotification);
     }
   }
 }

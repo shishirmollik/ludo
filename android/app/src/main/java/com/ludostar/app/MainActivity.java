@@ -37,6 +37,7 @@ public class MainActivity extends BridgeActivity {
     private static final int REQ_NOTIF_PERM = 1001;
     private static final int REQ_STORAGE_PERM = 1002;
     private boolean pendingBatteryPrompt = false;
+    private boolean pendingExactAlarmPrompt = false;
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -68,6 +69,18 @@ public class MainActivity extends BridgeActivity {
             .putInt("activityPid", android.os.Process.myPid())
             .commit();
         syncBackgroundServiceFromPrefs();
+        if (pendingExactAlarmPrompt) {
+            pendingExactAlarmPrompt = false;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !checkExactAlarmAllowed()) {
+                try {
+                    Intent intent = new Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM);
+                    intent.setData(Uri.parse("package:" + getPackageName()));
+                    startActivity(intent);
+                } catch (Exception ignored) {
+                    // ignore
+                }
+            }
+        }
     }
 
     @Override
@@ -153,11 +166,13 @@ public class MainActivity extends BridgeActivity {
     private void openBatteryOptimizationPrompt() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !checkBatteryOptimizationIgnored()) {
             try {
+                pendingExactAlarmPrompt = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !checkExactAlarmAllowed();
                 Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
                 intent.setData(Uri.parse("package:" + getPackageName()));
                 startActivity(intent);
                 return;
             } catch (Exception ignored) {
+                pendingExactAlarmPrompt = false;
                 // Fallback safely on OEM ROMs without standard battery dialog
             }
         }
@@ -194,8 +209,10 @@ public class MainActivity extends BridgeActivity {
             Intent serviceIntent = new Intent(this, ChatBackgroundService.class);
             if (ChatBackgroundService.shouldRunService(prefs)) {
                 ChatBackgroundService.scheduleBackgroundAlarms(this);
-                serviceIntent.setAction(ChatBackgroundService.ACTION_START_OR_SYNC);
-                startService(serviceIntent);
+                if (prefs.getBoolean("activityActive", false)) {
+                    serviceIntent.setAction(ChatBackgroundService.ACTION_START_OR_SYNC);
+                    startService(serviceIntent);
+                }
             } else {
                 ChatBackgroundService.cancelBackgroundAlarms(this);
                 serviceIntent.setAction(ChatBackgroundService.ACTION_STOP);
@@ -242,7 +259,12 @@ public class MainActivity extends BridgeActivity {
                 if (obj.has("discreetMode")) ed.putBoolean("discreetMode", obj.optBoolean("discreetMode", false));
                 if (obj.has("vibration")) ed.putBoolean("vibration", obj.optBoolean("vibration", true));
                 if (obj.has("notifyOnline")) ed.putBoolean("notifyOnline", obj.optBoolean("notifyOnline", true));
-                if (obj.has("roomCode")) ed.putString("roomCode", obj.optString("roomCode", ""));
+                if (obj.has("roomCode")) {
+                    String nextRoom = obj.optString("roomCode", "").trim().toUpperCase(java.util.Locale.US);
+                    if (!nextRoom.isEmpty() || obj.optBoolean("explicitClearRoom", false)) {
+                        ed.putString("roomCode", nextRoom);
+                    }
+                }
                 if (obj.has("guestId")) ed.putString("guestId", obj.optString("guestId", ""));
                 if (obj.has("guestName")) ed.putString("guestName", obj.optString("guestName", ""));
                 if (obj.has("inActiveChat")) {
@@ -257,9 +279,10 @@ public class MainActivity extends BridgeActivity {
                 long currentLast = prefs.getLong("lastNotifiedMs", 0L);
                 if (lastSeenMsgMs > currentLast) {
                     ed.putLong("lastNotifiedMs", lastSeenMsgMs);
+                    ed.putBoolean("msgBaselineDone", true);
                 }
 
-                ed.apply();
+                ed.commit();
                 if (obj.has("recentMsgIds")) {
                     ChatBackgroundService.mergeKnownMessageIds(prefs, obj.optJSONArray("recentMsgIds"));
                 }

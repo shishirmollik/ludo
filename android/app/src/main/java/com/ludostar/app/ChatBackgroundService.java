@@ -68,7 +68,6 @@ public class ChatBackgroundService extends Service {
     private static final ExecutorService ONE_SHOT_EXECUTOR = Executors.newSingleThreadExecutor();
     private static final Object POLL_LOCK = new Object();
     private static volatile long lastPollElapsedMs = 0L;
-    private static int pollTick = 0;
     private static volatile long quotaBackoffUntilMs = 0L;
 
     @Override
@@ -380,28 +379,21 @@ public class ChatBackgroundService extends Service {
             lastPollElapsedMs = elapsed;
         }
 
-        String roomCode = prefs.getString("roomCode", "").trim();
+        String roomCode = prefs.getString("roomCode", "").trim().toUpperCase(Locale.US);
         String guestId = prefs.getString("guestId", "").trim();
         String projectId = prefs.getString("firestoreProjectId", DEFAULT_PROJECT_ID);
         String databaseId = prefs.getString("firestoreDatabaseId", DEFAULT_DATABASE_ID);
         String apiKey = prefs.getString("firestoreApiKey", DEFAULT_API_KEY);
-        if (roomCode.isEmpty() || apiKey.isEmpty()) return;
+        if (roomCode.length() < 2 || apiKey.isEmpty()) return;
 
         long lastNotifiedMs = prefs.getLong("lastNotifiedMs", 0L);
-        if (lastNotifiedMs <= 0L) {
-            lastNotifiedMs = now;
-            prefs.edit().putLong("lastNotifiedMs", lastNotifiedMs).apply();
-        }
-        // Include a 2-minute overlap window so minor phone clock skew never skips incoming messages
-        long sinceMs = Math.max(0L, lastNotifiedMs - 120_000L);
-
         boolean panelNotification = prefs.getBoolean("panelNotification", true);
         boolean chatPreview = prefs.getBoolean("chatPreview", true);
         boolean discreetMode = prefs.getBoolean("discreetMode", false);
         boolean vibration = prefs.getBoolean("vibration", true);
         boolean notifyOnline = prefs.getBoolean("notifyOnline", true);
 
-        // 1. Poll strictly newer messages from Firestore REST API (every 5s while service runs, or on alarm wake)
+        // 1. Poll latest messages via DESC limit (clock-skew proof + deduplicated via notifiedIds)
         pollMessages(
             ctx,
             prefs,
@@ -410,7 +402,6 @@ public class ChatBackgroundService extends Service {
             apiKey,
             roomCode,
             guestId,
-            sinceMs,
             lastNotifiedMs,
             false,
             panelNotification,
@@ -419,9 +410,10 @@ public class ChatBackgroundService extends Service {
             vibration
         );
 
-        // 2. Poll partner online presence every 3rd wake (~24s in background)
-        pollTick++;
-        if (notifyOnline && panelNotification && (forceOnlinePoll || pollTick % 3 == 0)) {
+        // 2. Poll partner online presence using persisted timestamp so process restarts never skip it
+        long lastMemberPollAtMs = prefs.getLong("lastMemberPollAtMs", 0L);
+        if (notifyOnline && panelNotification && (forceOnlinePoll || lastMemberPollAtMs == 0L || (now - lastMemberPollAtMs) >= 10_000L)) {
+            prefs.edit().putLong("lastMemberPollAtMs", now).commit();
             pollMembersOnline(
                 ctx,
                 prefs,
@@ -445,7 +437,6 @@ public class ChatBackgroundService extends Service {
         String apiKey,
         String roomCode,
         String guestId,
-        long sinceMs,
         long lastNotifiedMs,
         boolean activelyViewingChat,
         boolean panelNotification,
@@ -470,24 +461,14 @@ public class ChatBackgroundService extends Service {
                 new JSONArray().put(new JSONObject().put("collectionId", "messages"))
             );
             structuredQuery.put(
-                "where",
-                new JSONObject().put(
-                    "fieldFilter",
-                    new JSONObject()
-                        .put("field", new JSONObject().put("fieldPath", "createdAtMs"))
-                        .put("op", "GREATER_THAN")
-                        .put("value", new JSONObject().put("integerValue", String.valueOf(sinceMs)))
-                )
-            );
-            structuredQuery.put(
                 "orderBy",
                 new JSONArray().put(
                     new JSONObject()
                         .put("field", new JSONObject().put("fieldPath", "createdAtMs"))
-                        .put("direction", "ASCENDING")
+                        .put("direction", "DESCENDING")
                 )
             );
-            structuredQuery.put("limit", 12);
+            structuredQuery.put("limit", 15);
             queryBody.put("structuredQuery", structuredQuery);
 
             URL url = new URL(endpoint);
@@ -504,7 +485,7 @@ public class ChatBackgroundService extends Service {
             }
 
             int status = conn.getResponseCode();
-            if (status == 429 || status == 403) {
+            if (status == 429) {
                 markBgQuotaExhaustedToday(prefs);
                 quotaBackoffUntilMs = System.currentTimeMillis() + (15L * 60L * 1000L);
                 return;
@@ -519,10 +500,12 @@ public class ChatBackgroundService extends Service {
 
             int readUnits = 0;
             Set<String> notifiedIds = loadNotifiedIds(prefs);
+            boolean baselineDone = prefs.getBoolean("msgBaselineDone", false) || !notifiedIds.isEmpty() || lastNotifiedMs > 0L;
             long newestMs = lastNotifiedMs;
             boolean idsChanged = false;
 
-            for (int i = 0; i < results.length(); i++) {
+            // Iterate oldest-to-newest (reverse of DESC) so multiple unread alerts appear in order
+            for (int i = results.length() - 1; i >= 0; i--) {
                 JSONObject row = results.optJSONObject(i);
                 if (row == null) continue;
                 JSONObject doc = row.optJSONObject("document");
@@ -552,6 +535,9 @@ public class ChatBackgroundService extends Service {
                 notifiedIds.add(msgId);
                 idsChanged = true;
 
+                if (!baselineDone) {
+                    continue;
+                }
                 if (!guestId.isEmpty() && senderId.equals(guestId)) {
                     continue;
                 }
@@ -591,6 +577,9 @@ public class ChatBackgroundService extends Service {
                 showPopupNotification(ctx, title, body, vibration, notifId);
             }
 
+            if (!baselineDone) {
+                prefs.edit().putBoolean("msgBaselineDone", true).commit();
+            }
             if (newestMs > lastNotifiedMs || idsChanged) {
                 saveNotifiedState(prefs, newestMs, notifiedIds);
             }
@@ -630,7 +619,7 @@ public class ChatBackgroundService extends Service {
             conn.setReadTimeout(4500);
 
             int status = conn.getResponseCode();
-            if (status == 429 || status == 403) {
+            if (status == 429) {
                 markBgQuotaExhaustedToday(prefs);
                 quotaBackoffUntilMs = System.currentTimeMillis() + (15L * 60L * 1000L);
                 return;
@@ -673,7 +662,7 @@ public class ChatBackgroundService extends Service {
                 boolean prev = cachedMap.optBoolean(memberId, false);
                 cachedMap.put(memberId, isOnline);
 
-                if (initialized && hadPrev && !prev && isOnline && !activelyViewingChat) {
+                if (initialized && (!hadPrev || !prev) && isOnline && !activelyViewingChat) {
                     int notifId = 9000 + Math.abs(memberId.hashCode() % 10000);
                     showPopupNotification(
                         ctx,
@@ -688,7 +677,7 @@ public class ChatBackgroundService extends Service {
             prefs.edit()
                 .putBoolean("membersOnlineInitialized", true)
                 .putString("memberOnlineMap", cachedMap.toString())
-                .apply();
+                .commit();
         } catch (Exception ignored) {
             // ignore
         } finally {
@@ -811,7 +800,7 @@ public class ChatBackgroundService extends Service {
             if (i > 0) sb.append(',');
             sb.append(list.get(i));
         }
-        prefs.edit().putString("notifiedIds", sb.toString()).apply();
+        prefs.edit().putString("notifiedIds", sb.toString()).commit();
     }
 
     private static void saveNotifiedState(SharedPreferences prefs, long newestMs, Set<String> ids) {
@@ -827,7 +816,7 @@ public class ChatBackgroundService extends Service {
         prefs.edit()
             .putLong("lastNotifiedMs", newestMs)
             .putString("notifiedIds", sb.toString())
-            .apply();
+            .commit();
     }
 
     private static String getStringField(JSONObject fields, String key) {
