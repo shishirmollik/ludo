@@ -478,9 +478,12 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     vanishModeRef.current = vanishMode;
   }, [vanishMode]);
 
-  const [notifEnabled, setNotifEnabled] = useState<boolean>(() =>
-    saved.notifEnabled !== undefined ? Boolean(saved.notifEnabled) : isNativeAndroid()
-  );
+  const [notifEnabled, setNotifEnabled] = useState<boolean>(() => {
+    if (isNativeAndroid() && !localStorage.getItem('ludostar_notif_v3_migrated')) {
+      return true;
+    }
+    return saved.notifEnabled !== undefined ? Boolean(saved.notifEnabled) : isNativeAndroid();
+  });
   const [alwaysOn247, setAlwaysOn247] = useState<boolean>(saved.alwaysOn247 !== false);
   const [panelNotification, setPanelNotification] = useState<boolean>(
     saved.panelNotification !== false
@@ -603,6 +606,10 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
       (max, m) => (m.createdAt > max ? m.createdAt : max),
       0
     );
+    const recentMsgIds = messagesRef.current.slice(-30).map((m) => m.id);
+    const activeBgRoom = joinedRoom
+      ? roomCode
+      : roomCode || savedChannels[0] || '';
     syncNativeNotificationConfig({
       enabled: notifEnabled,
       alwaysOn247,
@@ -611,11 +618,12 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
       discreetMode,
       vibration: vibrationEnabled,
       notifyOnline,
-      roomCode: joinedRoom ? roomCode : '',
+      roomCode: activeBgRoom,
       guestId: effectiveGuestId,
       guestName: guestName.trim() || 'Guest',
       inActiveChat: joinedRoom && document.visibilityState === 'visible',
       lastSeenMsgMs: maxMsgMs,
+      recentMsgIds,
     });
     setNativePermStatus(getNativeNotificationStatus());
 
@@ -635,6 +643,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     vibrationEnabled,
     notifyOnline,
     roomCode,
+    savedChannels,
     joinedRoom,
     guestName,
     effectiveGuestId,
@@ -645,9 +654,9 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     if (!isNativeAndroid() || !joinedRoom || !notifEnabled || !alwaysOn247) return;
     const status = getNativeNotificationStatus();
     if (status.hasPermission && status.batteryIgnored && status.exactAlarmAllowed) return;
-    const promptedFlag = localStorage.getItem('ludostar_battery_prompted_v1');
+    const promptedFlag = localStorage.getItem('ludostar_battery_prompted_v2');
     if (!status.hasPermission || !promptedFlag) {
-      localStorage.setItem('ludostar_battery_prompted_v1', '1');
+      localStorage.setItem('ludostar_battery_prompted_v2', '1');
       requestNativePermissions(
         (!status.batteryIgnored || !status.exactAlarmAllowed) && !promptedFlag
       );
@@ -1031,7 +1040,8 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
         (max, m) => (m.createdAt > max ? m.createdAt : max),
         0
       );
-      updateNativeForegroundChatState(visible, latestMs);
+      const recentIds = messagesRef.current.slice(-30).map((m) => m.id);
+      updateNativeForegroundChatState(visible, latestMs, recentIds);
       void updateCloudMemberPresence({
         channelCode: roomCode,
         guestId: effectiveGuestId,
@@ -1056,7 +1066,8 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
         (max, m) => (m.createdAt > max ? m.createdAt : max),
         0
       );
-      updateNativeForegroundChatState(false, latestMs);
+      const recentIds = messagesRef.current.slice(-30).map((m) => m.id);
+      updateNativeForegroundChatState(false, latestMs, recentIds);
       window.removeEventListener('online', handleOnlineStatus);
       window.removeEventListener('offline', handleOnlineStatus);
       document.removeEventListener('visibilitychange', handleVisibility);
@@ -1090,7 +1101,8 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
   useEffect(() => {
     if (!joinedRoom || !roomCode) return;
     const latestMs = messages.reduce((max, m) => (m.createdAt > max ? m.createdAt : max), 0);
-    updateNativeForegroundChatState(document.visibilityState === 'visible', latestMs);
+    const recentIds = messages.slice(-30).map((m) => m.id);
+    updateNativeForegroundChatState(document.visibilityState === 'visible', latestMs, recentIds);
     if (document.visibilityState !== 'visible') return;
     const unseen = messages.filter(
       (m) => m.senderId !== effectiveGuestId && !m.seenBy.includes(effectiveGuestId)

@@ -27,8 +27,13 @@ function readSavedChatPrefs(): SavedChatPrefs {
       string,
       unknown
     >;
+    const rawRoom = typeof raw.roomCode === 'string' ? normalizeChannelCode(raw.roomCode) : '';
+    const fallbackRoom =
+      Array.isArray(raw.savedChannels) && typeof raw.savedChannels[0] === 'string'
+        ? normalizeChannelCode(String(raw.savedChannels[0]))
+        : '';
     return {
-      roomCode: typeof raw.roomCode === 'string' ? normalizeChannelCode(raw.roomCode) : '',
+      roomCode: rawRoom || fallbackRoom,
       notifEnabled:
         raw.notifEnabled !== undefined ? Boolean(raw.notifEnabled) : isNativeAndroid(),
       panelNotification: raw.panelNotification !== false,
@@ -148,7 +153,7 @@ export const GlobalChatNotifier: React.FC<GlobalChatNotifierProps> = ({
 
           const createdAtMs =
             typeof data.createdAtMs === 'number' ? data.createdAtMs : Date.now();
-          updateNativeForegroundChatState(false, createdAtMs);
+          updateNativeForegroundChatState(false, createdAtMs, [msgId]);
 
           soundFX.playMessageChime();
           if (prefs.vibration && typeof navigator !== 'undefined' && navigator.vibrate) {

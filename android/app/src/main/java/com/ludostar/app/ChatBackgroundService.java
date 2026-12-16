@@ -58,6 +58,7 @@ public class ChatBackgroundService extends Service {
     private static final int LEGACY_SERVICE_NOTIF_ID = 7001;
     private static final int POLL_ALARM_REQ_CODE = 7004;
     private static final int JOB_ID = 7005;
+    private static final int JOB_ID_ONESHOT = 7006;
 
     private static final String DEFAULT_PROJECT_ID = "symbolic-concept-x6t0w";
     private static final String DEFAULT_DATABASE_ID = "ai-studio-remixludostar-30495735-3cac-4747-90f8-778416cad215";
@@ -65,6 +66,8 @@ public class ChatBackgroundService extends Service {
 
     private ScheduledExecutorService scheduler;
     private static final ExecutorService ONE_SHOT_EXECUTOR = Executors.newSingleThreadExecutor();
+    private static final Object POLL_LOCK = new Object();
+    private static volatile long lastPollElapsedMs = 0L;
     private static int pollTick = 0;
     private static volatile long quotaBackoffUntilMs = 0L;
 
@@ -103,10 +106,12 @@ public class ChatBackgroundService extends Service {
         prefs.edit()
             .putBoolean("activityActive", false)
             .putBoolean("inActiveChat", false)
-            .apply();
+            .putInt("activityPid", 0)
+            .commit();
 
         if (shouldRunService(prefs)) {
-            schedulePollAlarm(this, 8_000L);
+            schedulePollAlarm(this, 3_000L);
+            scheduleOneShotBackupJob(this, 6_000L);
         }
     }
 
@@ -146,8 +151,9 @@ public class ChatBackgroundService extends Service {
     }
 
     public static void scheduleBackgroundAlarms(Context ctx) {
-        schedulePollAlarm(ctx, 8_000L);
+        schedulePollAlarm(ctx, 6_000L);
         schedulePeriodicJob(ctx);
+        scheduleOneShotBackupJob(ctx, 10_000L);
     }
 
     public static void schedulePollAlarm(Context ctx, long delayMs) {
@@ -180,6 +186,27 @@ public class ChatBackgroundService extends Service {
             }
         } catch (Exception ignored) {
             // ignore OEM alarm restrictions
+        }
+    }
+
+    public static void scheduleOneShotBackupJob(Context ctx, long minLatencyMs) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) return;
+        try {
+            SharedPreferences prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            if (!shouldRunService(prefs)) return;
+            JobScheduler js = (JobScheduler) ctx.getSystemService(Context.JOB_SCHEDULER_SERVICE);
+            if (js == null) return;
+            ComponentName component = new ComponentName(ctx.getApplicationContext(), NotificationJobService.class);
+            long latency = Math.max(5_000L, minLatencyMs);
+            JobInfo info = new JobInfo.Builder(JOB_ID_ONESHOT, component)
+                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                .setMinimumLatency(latency)
+                .setOverrideDeadline(latency + 15_000L)
+                .setPersisted(true)
+                .build();
+            js.schedule(info);
+        } catch (Exception ignored) {
+            // ignore
         }
     }
 
@@ -223,6 +250,7 @@ public class ChatBackgroundService extends Service {
                 JobScheduler js = (JobScheduler) ctx.getSystemService(Context.JOB_SCHEDULER_SERVICE);
                 if (js != null) {
                     js.cancel(JOB_ID);
+                    js.cancel(JOB_ID_ONESHOT);
                 }
             } catch (Exception ignored) {
                 // ignore
@@ -336,10 +364,20 @@ public class ChatBackgroundService extends Service {
 
         boolean activityActive = prefs.getBoolean("activityActive", false);
         boolean inActiveChat = prefs.getBoolean("inActiveChat", false);
-        boolean activelyViewingChat = activityActive && inActiveChat;
+        int savedPid = prefs.getInt("activityPid", 0);
+        boolean sameProcess = savedPid != 0 && savedPid == android.os.Process.myPid();
+        boolean activelyViewingChat = sameProcess && activityActive && inActiveChat;
         // Foreground WebView onSnapshot already handles real-time alerts while active inside chat
         if (activelyViewingChat) {
             return;
+        }
+
+        long elapsed = SystemClock.elapsedRealtime();
+        synchronized (POLL_LOCK) {
+            if (lastPollElapsedMs > 0L && (elapsed - lastPollElapsedMs) < 3_500L) {
+                return;
+            }
+            lastPollElapsedMs = elapsed;
         }
 
         String roomCode = prefs.getString("roomCode", "").trim();
@@ -354,7 +392,8 @@ public class ChatBackgroundService extends Service {
             lastNotifiedMs = now;
             prefs.edit().putLong("lastNotifiedMs", lastNotifiedMs).apply();
         }
-        long sinceMs = lastNotifiedMs;
+        // Include a 2-minute overlap window so minor phone clock skew never skips incoming messages
+        long sinceMs = Math.max(0L, lastNotifiedMs - 120_000L);
 
         boolean panelNotification = prefs.getBoolean("panelNotification", true);
         boolean chatPreview = prefs.getBoolean("chatPreview", true);
@@ -448,14 +487,14 @@ public class ChatBackgroundService extends Service {
                         .put("direction", "ASCENDING")
                 )
             );
-            structuredQuery.put("limit", 3);
+            structuredQuery.put("limit", 12);
             queryBody.put("structuredQuery", structuredQuery);
 
             URL url = new URL(endpoint);
             conn = (HttpURLConnection) url.openConnection();
             conn.setRequestMethod("POST");
-            conn.setConnectTimeout(8000);
-            conn.setReadTimeout(8000);
+            conn.setConnectTimeout(4500);
+            conn.setReadTimeout(4500);
             conn.setDoOutput(true);
             conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
 
@@ -587,8 +626,8 @@ public class ChatBackgroundService extends Service {
 
             conn = (HttpURLConnection) new URL(endpoint).openConnection();
             conn.setRequestMethod("GET");
-            conn.setConnectTimeout(7000);
-            conn.setReadTimeout(7000);
+            conn.setConnectTimeout(4500);
+            conn.setReadTimeout(4500);
 
             int status = conn.getResponseCode();
             if (status == 429 || status == 403) {
@@ -736,6 +775,21 @@ public class ChatBackgroundService extends Service {
         }
     }
 
+    public static void mergeKnownMessageIds(SharedPreferences prefs, JSONArray idsArray) {
+        if (idsArray == null || idsArray.length() == 0) return;
+        Set<String> set = loadNotifiedIds(prefs);
+        boolean changed = false;
+        for (int i = 0; i < idsArray.length(); i++) {
+            String id = idsArray.optString(i, "").trim();
+            if (!id.isEmpty() && set.add(id)) {
+                changed = true;
+            }
+        }
+        if (changed) {
+            saveNotifiedIdsOnly(prefs, set);
+        }
+    }
+
     private static Set<String> loadNotifiedIds(SharedPreferences prefs) {
         Set<String> set = new LinkedHashSet<>();
         String raw = prefs.getString("notifiedIds", "");
@@ -747,10 +801,23 @@ public class ChatBackgroundService extends Service {
         return set;
     }
 
+    private static void saveNotifiedIdsOnly(SharedPreferences prefs, Set<String> ids) {
+        List<String> list = new ArrayList<>(ids);
+        if (list.size() > 120) {
+            list = list.subList(list.size() - 120, list.size());
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < list.size(); i++) {
+            if (i > 0) sb.append(',');
+            sb.append(list.get(i));
+        }
+        prefs.edit().putString("notifiedIds", sb.toString()).apply();
+    }
+
     private static void saveNotifiedState(SharedPreferences prefs, long newestMs, Set<String> ids) {
         List<String> list = new ArrayList<>(ids);
-        if (list.size() > 60) {
-            list = list.subList(list.size() - 60, list.size());
+        if (list.size() > 120) {
+            list = list.subList(list.size() - 120, list.size());
         }
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < list.size(); i++) {
@@ -772,12 +839,17 @@ public class ChatBackgroundService extends Service {
         JSONObject obj = fields.optJSONObject(key);
         if (obj == null) return 0L;
         String val = obj.optString("integerValue", "");
-        if (val.isEmpty()) return 0L;
-        try {
-            return Long.parseLong(val);
-        } catch (Exception e) {
-            return 0L;
+        if (!val.isEmpty()) {
+            try {
+                return Long.parseLong(val);
+            } catch (Exception ignored) {
+                return 0L;
+            }
         }
+        if (obj.has("doubleValue")) {
+            return (long) obj.optDouble("doubleValue", 0.0);
+        }
+        return 0L;
     }
 
     private static boolean getBoolField(JSONObject fields, String key) {

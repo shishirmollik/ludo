@@ -79,15 +79,38 @@ export default function App() {
         string,
         unknown
       >;
-      const notifEnabled =
+      const migratedKey = 'ludostar_notif_v3_migrated';
+      let notifEnabled =
         saved.notifEnabled !== undefined ? Boolean(saved.notifEnabled) : true;
-      const alwaysOn247 = saved.alwaysOn247 !== false;
-      const roomCode = typeof saved.roomCode === 'string' ? saved.roomCode.trim() : '';
+      let alwaysOn247 = saved.alwaysOn247 !== false;
+      let panelNotification = saved.panelNotification !== false;
+      if (!localStorage.getItem(migratedKey)) {
+        localStorage.setItem(migratedKey, '1');
+        notifEnabled = true;
+        alwaysOn247 = true;
+        panelNotification = true;
+        localStorage.setItem(
+          CHAT_PROFILE_KEY,
+          JSON.stringify({
+            ...saved,
+            notifEnabled: true,
+            alwaysOn247: true,
+            panelNotification: true,
+          })
+        );
+      }
+
+      const rawRoom = typeof saved.roomCode === 'string' ? saved.roomCode.trim() : '';
+      const fallbackRoom =
+        Array.isArray(saved.savedChannels) && typeof saved.savedChannels[0] === 'string'
+          ? String(saved.savedChannels[0]).trim()
+          : '';
+      const roomCode = rawRoom || fallbackRoom;
 
       syncNativeNotificationConfig({
         enabled: notifEnabled,
         alwaysOn247,
-        panelNotification: saved.panelNotification !== false,
+        panelNotification,
         chatPreview: saved.chatPreview !== false,
         discreetMode: Boolean(saved.discreetMode),
         vibration: saved.vibration !== false,

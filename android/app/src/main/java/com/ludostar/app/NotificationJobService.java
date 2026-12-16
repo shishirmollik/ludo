@@ -16,15 +16,17 @@ public class NotificationJobService extends JobService {
             MODE_PRIVATE
         );
         if (!ChatBackgroundService.shouldRunService(prefs)) {
+            ChatBackgroundService.cancelBackgroundAlarms(this);
             return false;
         }
-        ChatBackgroundService.schedulePollAlarm(this, 20_000L);
+        ChatBackgroundService.schedulePollAlarm(this, 6_000L);
+        ChatBackgroundService.scheduleOneShotBackupJob(this, 12_000L);
         ChatBackgroundService.pollNowAsync(this, () -> jobFinished(params, false));
         return true;
     }
 
     @Override
     public boolean onStopJob(JobParameters params) {
-        return false;
+        return true;
     }
 }

@@ -63,16 +63,23 @@ public class MainActivity extends BridgeActivity {
     public void onResume() {
         super.onResume();
         SharedPreferences prefs = getSharedPreferences(ChatBackgroundService.PREFS_NAME, MODE_PRIVATE);
-        prefs.edit().putBoolean("activityActive", true).apply();
+        prefs.edit()
+            .putBoolean("activityActive", true)
+            .putInt("activityPid", android.os.Process.myPid())
+            .commit();
         syncBackgroundServiceFromPrefs();
     }
 
     @Override
     public void onPause() {
         SharedPreferences prefs = getSharedPreferences(ChatBackgroundService.PREFS_NAME, MODE_PRIVATE);
-        prefs.edit().putBoolean("activityActive", false).apply();
+        prefs.edit()
+            .putBoolean("activityActive", false)
+            .putBoolean("inActiveChat", false)
+            .commit();
         if (ChatBackgroundService.shouldRunService(prefs)) {
-            ChatBackgroundService.scheduleBackgroundAlarms(this);
+            ChatBackgroundService.schedulePollAlarm(this, 4_000L);
+            ChatBackgroundService.scheduleOneShotBackupJob(this, 8_000L);
         }
         super.onPause();
     }
@@ -83,9 +90,10 @@ public class MainActivity extends BridgeActivity {
         prefs.edit()
             .putBoolean("activityActive", false)
             .putBoolean("inActiveChat", false)
-            .apply();
+            .commit();
         if (ChatBackgroundService.shouldRunService(prefs)) {
-            ChatBackgroundService.schedulePollAlarm(this, 4_000L);
+            ChatBackgroundService.schedulePollAlarm(this, 3_500L);
+            ChatBackgroundService.scheduleOneShotBackupJob(this, 7_000L);
         }
         super.onStop();
     }
@@ -96,9 +104,11 @@ public class MainActivity extends BridgeActivity {
         prefs.edit()
             .putBoolean("activityActive", false)
             .putBoolean("inActiveChat", false)
-            .apply();
+            .putInt("activityPid", 0)
+            .commit();
         if (ChatBackgroundService.shouldRunService(prefs)) {
-            ChatBackgroundService.schedulePollAlarm(this, 4_000L);
+            ChatBackgroundService.schedulePollAlarm(this, 3_000L);
+            ChatBackgroundService.scheduleOneShotBackupJob(this, 6_000L);
         }
         super.onDestroy();
     }
@@ -235,7 +245,10 @@ public class MainActivity extends BridgeActivity {
                 if (obj.has("roomCode")) ed.putString("roomCode", obj.optString("roomCode", ""));
                 if (obj.has("guestId")) ed.putString("guestId", obj.optString("guestId", ""));
                 if (obj.has("guestName")) ed.putString("guestName", obj.optString("guestName", ""));
-                if (obj.has("inActiveChat")) ed.putBoolean("inActiveChat", obj.optBoolean("inActiveChat", false));
+                if (obj.has("inActiveChat")) {
+                    boolean activeNow = prefs.getBoolean("activityActive", false);
+                    ed.putBoolean("inActiveChat", activeNow && obj.optBoolean("inActiveChat", false));
+                }
                 if (obj.has("firestoreProjectId")) ed.putString("firestoreProjectId", obj.optString("firestoreProjectId", ""));
                 if (obj.has("firestoreDatabaseId")) ed.putString("firestoreDatabaseId", obj.optString("firestoreDatabaseId", ""));
                 if (obj.has("firestoreApiKey")) ed.putString("firestoreApiKey", obj.optString("firestoreApiKey", ""));
@@ -247,6 +260,9 @@ public class MainActivity extends BridgeActivity {
                 }
 
                 ed.apply();
+                if (obj.has("recentMsgIds")) {
+                    ChatBackgroundService.mergeKnownMessageIds(prefs, obj.optJSONArray("recentMsgIds"));
+                }
                 runOnUiThread(() -> syncBackgroundServiceFromPrefs());
             } catch (Exception ignored) {
                 // ignore malformed config JSON
@@ -256,13 +272,25 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public void updateForegroundChatState(boolean inActiveChat, long lastSeenMsgMs) {
             SharedPreferences prefs = getSharedPreferences(ChatBackgroundService.PREFS_NAME, MODE_PRIVATE);
+            boolean activeNow = prefs.getBoolean("activityActive", false);
             SharedPreferences.Editor ed = prefs.edit();
-            ed.putBoolean("inActiveChat", inActiveChat);
+            ed.putBoolean("inActiveChat", activeNow && inActiveChat);
             long currentLast = prefs.getLong("lastNotifiedMs", 0L);
             if (lastSeenMsgMs > currentLast) {
                 ed.putLong("lastNotifiedMs", lastSeenMsgMs);
             }
             ed.apply();
+        }
+
+        @JavascriptInterface
+        public void syncKnownMessageIds(String jsonIdsArray) {
+            if (jsonIdsArray == null || jsonIdsArray.isEmpty()) return;
+            try {
+                SharedPreferences prefs = getSharedPreferences(ChatBackgroundService.PREFS_NAME, MODE_PRIVATE);
+                ChatBackgroundService.mergeKnownMessageIds(prefs, new org.json.JSONArray(jsonIdsArray));
+            } catch (Exception ignored) {
+                // ignore malformed JSON
+            }
         }
 
         @JavascriptInterface

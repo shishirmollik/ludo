@@ -8,6 +8,7 @@ export interface LudoAndroidBridgeApi {
   requestNotificationPermissions: (includeBatteryPrompt: boolean) => void;
   syncNotificationConfig: (jsonConfig: string) => void;
   updateForegroundChatState: (inActiveChat: boolean, lastSeenMsgMs: number) => void;
+  syncKnownMessageIds?: (jsonIdsArray: string) => void;
   showNativeNotification: (title: string, body: string, vibration: boolean) => void;
   beginMediaSave?: (saveId: string) => void;
   appendMediaSaveChunk?: (saveId: string, base64Chunk: string) => boolean;
@@ -36,6 +37,7 @@ export interface NativeNotificationSyncConfig {
   guestName: string;
   inActiveChat?: boolean;
   lastSeenMsgMs?: number;
+  recentMsgIds?: string[];
 }
 
 export function isNativeAndroid(): boolean {
@@ -93,11 +95,19 @@ export function syncNativeNotificationConfig(config: NativeNotificationSyncConfi
 
 export function updateNativeForegroundChatState(
   inActiveChat: boolean,
-  lastSeenMsgMs = 0
+  lastSeenMsgMs = 0,
+  recentMsgIds?: string[]
 ): void {
   if (!isNativeAndroid()) return;
   try {
     window.LudoAndroidBridge?.updateForegroundChatState(inActiveChat, lastSeenMsgMs);
+    if (
+      recentMsgIds &&
+      recentMsgIds.length > 0 &&
+      typeof window.LudoAndroidBridge?.syncKnownMessageIds === 'function'
+    ) {
+      window.LudoAndroidBridge.syncKnownMessageIds(JSON.stringify(recentMsgIds.slice(-40)));
+    }
   } catch {
     // ignore
   }
