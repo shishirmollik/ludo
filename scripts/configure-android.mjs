@@ -60,10 +60,33 @@ if (!manifest.includes('android.hardware.camera')) {
   );
 }
 
-if (!manifest.includes('android:name=".ChatBackgroundService"')) {
+const manifestComponents = [
+  {
+    marker: 'android:name=".ChatBackgroundService"',
+    xml: `        <service\n            android:name=".ChatBackgroundService"\n            android:enabled="true"\n            android:exported="false" />`,
+  },
+  {
+    marker: 'android:name=".NotificationJobService"',
+    xml: `        <service\n            android:name=".NotificationJobService"\n            android:permission="android.permission.BIND_JOB_SERVICE"\n            android:exported="false" />`,
+  },
+  {
+    marker: 'android:name=".ChatPollReceiver"',
+    xml: `        <receiver\n            android:name=".ChatPollReceiver"\n            android:enabled="true"\n            android:exported="false" />`,
+  },
+  {
+    marker: 'android:name=".BootReceiver"',
+    xml: `        <receiver\n            android:name=".BootReceiver"\n            android:enabled="true"\n            android:exported="true">\n            <intent-filter>\n                <action android:name="android.intent.action.BOOT_COMPLETED" />\n                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />\n            </intent-filter>\n        </receiver>`,
+  },
+];
+
+const missingComponents = manifestComponents
+  .filter((c) => !manifest.includes(c.marker))
+  .map((c) => c.xml);
+
+if (missingComponents.length > 0) {
   manifest = manifest.replace(
     /<\/application>/,
-    `        <service\n            android:name=".ChatBackgroundService"\n            android:enabled="true"\n            android:exported="false" />\n\n        <service\n            android:name=".NotificationJobService"\n            android:permission="android.permission.BIND_JOB_SERVICE"\n            android:exported="false" />\n\n        <receiver\n            android:name=".ChatPollReceiver"\n            android:enabled="true"\n            android:exported="false" />\n\n        <receiver\n            android:name=".BootReceiver"\n            android:enabled="true"\n            android:exported="true">\n            <intent-filter>\n                <action android:name="android.intent.action.BOOT_COMPLETED" />\n                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />\n            </intent-filter>\n        </receiver>\n    </application>`
+    `${missingComponents.join('\n\n')}\n    </application>`
   );
 }
 

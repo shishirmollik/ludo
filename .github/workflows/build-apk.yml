@@ -35,49 +35,20 @@ jobs:
           java-version: 21
 
       - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools platforms;android-35 build-tools;35.0.0
+
+      - name: Accept Android SDK licenses
         run: |
-          SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          if [ ! -d "$SDK_DIR" ]; then
-            SDK_DIR="$HOME/android-sdk"
-            mkdir -p "$SDK_DIR"
-          fi
-          if [ ! -w "$SDK_DIR" ]; then
-            sudo chown -R "$(id -un)":"$(id -gn)" "$SDK_DIR"
-          fi
-          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
-
-          SDKMANAGER=""
-          for candidate in \
-            "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" \
-            "$SDK_DIR/cmdline-tools/bin/sdkmanager" \
-            $(find "$SDK_DIR/cmdline-tools" -name sdkmanager -type f 2>/dev/null || true); do
-            if [ -x "$candidate" ]; then
-              SDKMANAGER="$candidate"
-              break
-            fi
-          done
-
-          if [ -z "$SDKMANAGER" ]; then
-            mkdir -p "$SDK_DIR/cmdline-tools"
-            curl -fsSL https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o /tmp/cmdline-tools.zip
-            unzip -q /tmp/cmdline-tools.zip -d "$SDK_DIR/cmdline-tools"
-            mv "$SDK_DIR/cmdline-tools/cmdline-tools" "$SDK_DIR/cmdline-tools/latest"
-            rm -f /tmp/cmdline-tools.zip
-            SDKMANAGER="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
-          fi
-
-          SDK_JAVA="${JAVA_HOME_17_X64:-$JAVA_HOME}"
           set +o pipefail
-          yes | JAVA_HOME="$SDK_JAVA" "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses >/dev/null 2>&1 || true
-          yes | JAVA_HOME="$SDK_JAVA" "$SDKMANAGER" --sdk_root="$SDK_DIR" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
           set -o pipefail
-          echo "$SDK_DIR/platform-tools" >> "$GITHUB_PATH"
 
       - name: Ensure ImageMagick is available for icon sizing
         run: |
           if ! command -v convert >/dev/null 2>&1; then
-            sudo apt-get update && sudo apt-get install -y imagemagick
+            (sudo apt-get update && sudo apt-get install -y imagemagick) || true
           fi
 
       - name: Install dependencies
