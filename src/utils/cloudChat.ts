@@ -27,8 +27,8 @@ import {
 
 export const MAX_CHANNEL_MEMBERS = 3;
 const FIRESTORE_MEDIA_PREFIX = 'firestore://';
-const FIRESTORE_CHUNK_RAW_BYTES = 380 * 1024; // ~507KB base64 per chunk, well below 1MB doc limit
-const MAX_FIRESTORE_MEDIA_BYTES = 10 * 1024 * 1024; // 10MB fallback cap
+const FIRESTORE_CHUNK_RAW_BYTES = 345 * 1024; // ~460KB base64 per chunk, up to 30 chunks (~10.3MB)
+const MAX_FIRESTORE_MEDIA_BYTES = 10 * 1024 * 1024; // 10MB cap matching firestore.rules
 
 const cloudMediaObjectUrlCache = new Map<string, string>();
 const cloudMediaLoadingPromises = new Map<string, Promise<string>>();
@@ -470,30 +470,39 @@ export async function markCloudMessagesSeen(
 export async function deleteCloudMessages(channelCode: string, messageIds: string[]): Promise<void> {
   const code = normalizeChannelCode(channelCode);
   if (!code || messageIds.length === 0) return;
-  const batch = writeBatch(db);
-  for (const id of messageIds.slice(0, 100)) {
-    batch.delete(doc(db, 'channels', code, 'messages', sanitizeDeviceGuestId(id)));
+  try {
+    for (let i = 0; i < messageIds.length; i += 400) {
+      const batch = writeBatch(db);
+      for (const id of messageIds.slice(i, i + 400)) {
+        batch.delete(doc(db, 'channels', code, 'messages', sanitizeDeviceGuestId(id)));
+      }
+      await batch.commit();
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `channels/${code}/messages`);
   }
-  await batch.commit().catch(() => {});
 }
 
 export async function clearCloudMessages(channelCode: string): Promise<void> {
   const code = normalizeChannelCode(channelCode);
   const path = `channels/${code}/messages`;
   try {
-    const snap = await getDocs(query(collection(db, 'channels', code, 'messages'), limit(100)));
-    if (snap.empty) {
-      recordFirestoreReadUnits(1);
-      return;
+    while (true) {
+      const snap = await getDocs(query(collection(db, 'channels', code, 'messages'), limit(400)));
+      if (snap.empty) {
+        recordFirestoreReadUnits(1);
+        break;
+      }
+      let readUnits = 0;
+      snap.docs.forEach((d) => {
+        readUnits += estimateDocReadUnits(estimateJsonByteSize(d.data()));
+      });
+      recordFirestoreReadUnits(readUnits);
+      const batch = writeBatch(db);
+      snap.docs.forEach((d) => batch.delete(d.ref));
+      await batch.commit();
+      if (snap.size < 400) break;
     }
-    let readUnits = 0;
-    snap.docs.forEach((d) => {
-      readUnits += estimateDocReadUnits(estimateJsonByteSize(d.data()));
-    });
-    recordFirestoreReadUnits(readUnits);
-    const batch = writeBatch(db);
-    snap.docs.forEach((d) => batch.delete(d.ref));
-    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -581,19 +590,26 @@ export async function uploadMediaToCloud(params: {
       createdAt: serverTimestamp(),
     });
 
-    // Write chunks in batches of 10 to stay well within Firestore batch size limits
-    for (let i = 0; i < chunks.length; i += 10) {
-      const batch = writeBatch(db);
-      const end = Math.min(i + 10, chunks.length);
-      for (let idx = i; idx < end; idx++) {
-        batch.set(doc(db, 'channels', code, 'media', mediaId, 'chunks', String(idx)), {
-          index: idx,
-          channelCode: code,
-          mediaId,
-          data: chunks[idx],
-        });
+    // Write chunks in small batches of 2 (~920KB per commit) with 1 retry so mobile data never times out
+    for (let i = 0; i < chunks.length; i += 2) {
+      const end = Math.min(i + 2, chunks.length);
+      const commitBatch = async () => {
+        const batch = writeBatch(db);
+        for (let idx = i; idx < end; idx++) {
+          batch.set(doc(db, 'channels', code, 'media', mediaId, 'chunks', String(idx)), {
+            index: idx,
+            channelCode: code,
+            mediaId,
+            data: chunks[idx],
+          });
+        }
+        await batch.commit();
+      };
+      try {
+        await commitBatch();
+      } catch {
+        await commitBatch();
       }
-      await batch.commit();
     }
 
     const mediaUrl = `${FIRESTORE_MEDIA_PREFIX}${code}/${mediaId}`;
@@ -604,6 +620,8 @@ export async function uploadMediaToCloud(params: {
 
     return { mediaId, mediaUrl, mimeType: cleanMime };
   } catch (error) {
+    // Clean up orphaned media header if chunk upload failed
+    void deleteDoc(headerRef).catch(() => {});
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
@@ -815,8 +833,7 @@ export function subscribeToChannelRealtime(
   const unsubMessages = onSnapshot(
     query(
       collection(db, 'channels', code, 'messages'),
-      orderBy('createdAtMs', 'desc'),
-      limit(20)
+      orderBy('createdAtMs', 'asc')
     ),
     (snap) => {
       if (!snap.metadata.fromCache) {
@@ -838,46 +855,44 @@ export function subscribeToChannelRealtime(
       }
       initialMessagesSnap = false;
 
-      const list: ChatMessage[] = snap.docs
-        .map((d) => {
-          const data = d.data();
-          return {
-            id: String(data.id || d.id),
-            roomCode: code,
-            senderId: String(data.senderId || ''),
-            senderName: String(data.senderName || 'Guest'),
-            type: (data.type as ChatMessage['type']) || 'text',
-            text: typeof data.text === 'string' ? data.text : undefined,
-            mediaUrl: typeof data.mediaUrl === 'string' ? data.mediaUrl : undefined,
-            mediaId: typeof data.mediaId === 'string' ? data.mediaId : undefined,
-            mimeType: typeof data.mimeType === 'string' ? data.mimeType : undefined,
-            caption: typeof data.caption === 'string' ? data.caption : undefined,
-            durationSec: typeof data.durationSec === 'number' ? data.durationSec : undefined,
-            replyTo:
-              data.replyTo && typeof data.replyTo === 'object'
-                ? {
-                    id: String((data.replyTo as Record<string, unknown>).id || ''),
-                    senderId: String((data.replyTo as Record<string, unknown>).senderId || ''),
-                    senderName: String((data.replyTo as Record<string, unknown>).senderName || 'Guest'),
-                    type:
-                      ((data.replyTo as Record<string, unknown>).type as ChatMessage['type']) ||
-                      'text',
-                    text:
-                      typeof (data.replyTo as Record<string, unknown>).text === 'string'
-                        ? String((data.replyTo as Record<string, unknown>).text)
-                        : undefined,
-                    caption:
-                      typeof (data.replyTo as Record<string, unknown>).caption === 'string'
-                        ? String((data.replyTo as Record<string, unknown>).caption)
-                        : undefined,
-                  }
-                : undefined,
-            vanish: Boolean(data.vanish),
-            createdAt: typeof data.createdAtMs === 'number' ? data.createdAtMs : Date.now(),
-            seenBy: Array.isArray(data.seenBy) ? data.seenBy.map(String) : [],
-          };
-        })
-        .reverse();
+      const list: ChatMessage[] = snap.docs.map((d) => {
+        const data = d.data();
+        return {
+          id: String(data.id || d.id),
+          roomCode: code,
+          senderId: String(data.senderId || ''),
+          senderName: String(data.senderName || 'Guest'),
+          type: (data.type as ChatMessage['type']) || 'text',
+          text: typeof data.text === 'string' ? data.text : undefined,
+          mediaUrl: typeof data.mediaUrl === 'string' ? data.mediaUrl : undefined,
+          mediaId: typeof data.mediaId === 'string' ? data.mediaId : undefined,
+          mimeType: typeof data.mimeType === 'string' ? data.mimeType : undefined,
+          caption: typeof data.caption === 'string' ? data.caption : undefined,
+          durationSec: typeof data.durationSec === 'number' ? data.durationSec : undefined,
+          replyTo:
+            data.replyTo && typeof data.replyTo === 'object'
+              ? {
+                  id: String((data.replyTo as Record<string, unknown>).id || ''),
+                  senderId: String((data.replyTo as Record<string, unknown>).senderId || ''),
+                  senderName: String((data.replyTo as Record<string, unknown>).senderName || 'Guest'),
+                  type:
+                    ((data.replyTo as Record<string, unknown>).type as ChatMessage['type']) ||
+                    'text',
+                  text:
+                    typeof (data.replyTo as Record<string, unknown>).text === 'string'
+                      ? String((data.replyTo as Record<string, unknown>).text)
+                      : undefined,
+                  caption:
+                    typeof (data.replyTo as Record<string, unknown>).caption === 'string'
+                      ? String((data.replyTo as Record<string, unknown>).caption)
+                      : undefined,
+                }
+              : undefined,
+          vanish: Boolean(data.vanish),
+          createdAt: typeof data.createdAtMs === 'number' ? data.createdAtMs : Date.now(),
+          seenBy: Array.isArray(data.seenBy) ? data.seenBy.map(String) : [],
+        };
+      });
       callbacks.onMessages(list);
     },
     handleSubError

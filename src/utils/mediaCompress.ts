@@ -114,11 +114,10 @@ export async function compressVideoBlobIfNeeded(
   const videoEl = document.createElement('video');
   videoEl.playsInline = true;
   videoEl.preload = 'auto';
-  videoEl.crossOrigin = 'anonymous';
   videoEl.src = objectUrl;
 
-  let audioCtx: AudioContext | null = null;
   let canvasStream: MediaStream | null = null;
+  let elStream: MediaStream | null = null;
   let drawTimer: number | null = null;
 
   try {
@@ -138,8 +137,9 @@ export async function compressVideoBlobIfNeeded(
     const vw = videoEl.videoWidth;
     const vh = videoEl.videoHeight;
 
-    // Skip transcoding very long clips (> 45s) to avoid waiting too long in real-time
-    if (vw <= 0 || vh <= 0 || duration <= 0 || duration > 45) {
+    // Allow compressing longer clips (up to 75s) when raw size exceeds ~9.5MB so it fits under 10MB Firestore cap
+    const maxCompressSec = blob.size > 9_500_000 ? 75 : 35;
+    if (vw <= 0 || vh <= 0 || duration <= 0 || duration > maxCompressSec) {
       return {
         blob,
         mimeType: cleanMime,
@@ -163,23 +163,16 @@ export async function compressVideoBlobIfNeeded(
       return { blob, mimeType: cleanMime, durationSec: Math.round(duration), compressed: false };
     }
 
-    // Route video audio silently through WebAudio so speakers stay quiet while keeping audio in recording
+    videoEl.muted = true;
     try {
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (AudioCtx) {
-        audioCtx = new AudioCtx();
-        const source = audioCtx.createMediaElementSource(videoEl);
-        const dest = audioCtx.createMediaStreamDestination();
-        source.connect(dest);
-        dest.stream.getAudioTracks().forEach((t) => tracks.push(t));
-        videoEl.muted = false;
-      } else {
-        videoEl.muted = true;
+      const capFn = (videoEl as HTMLVideoElement & { captureStream?: () => MediaStream; mozCaptureStream?: () => MediaStream }).captureStream
+        || (videoEl as HTMLVideoElement & { mozCaptureStream?: () => MediaStream }).mozCaptureStream;
+      if (typeof capFn === 'function') {
+        elStream = capFn.call(videoEl);
+        elStream?.getAudioTracks().forEach((t) => tracks.push(t));
       }
     } catch {
-      videoEl.muted = true;
+      // keep video-only track if audio capture unavailable
     }
 
     const recordingStream = new MediaStream(tracks);
@@ -223,7 +216,7 @@ export async function compressVideoBlobIfNeeded(
           }
         }
         reject(new Error('Compression timeout'));
-      }, Math.min(55_000, Math.ceil(duration * 1000) + 8_000));
+      }, Math.min(85_000, Math.ceil(duration * 1000) + 8_000));
 
       recorder.onstop = () => {
         window.clearTimeout(hardTimeout);
@@ -291,9 +284,7 @@ export async function compressVideoBlobIfNeeded(
       // ignore
     }
     canvasStream?.getTracks().forEach((t) => t.stop());
-    if (audioCtx && audioCtx.state !== 'closed') {
-      void audioCtx.close().catch(() => {});
-    }
+    elStream?.getTracks().forEach((t) => t.stop());
     URL.revokeObjectURL(objectUrl);
   }
 }

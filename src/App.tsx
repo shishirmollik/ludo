@@ -9,6 +9,7 @@ import {
   PinLockModal,
 } from './components/PinLockModal';
 import { PrivateChatRoom } from './components/PrivateChatRoom';
+import { GlobalChatNotifier } from './components/GlobalChatNotifier';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { soundFX } from './utils/sound';
 import { sanitizeDeviceGuestId } from './utils/cloudChat';
@@ -232,6 +233,11 @@ export default function App() {
           }}
         />
       )}
+
+      <GlobalChatNotifier
+        active={screen !== 'private_chat'}
+        guestId={profile.guestId}
+      />
       </div>
     </div>
   );

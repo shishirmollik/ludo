@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  Activity,
   ArrowLeft,
   Bell,
   BellOff,
@@ -83,11 +82,6 @@ import {
 } from '../utils/cloudChat';
 import { formatFirestoreErrorMessage, isQuotaExceededError } from '../firebase';
 import { compressImageBlob, compressVideoBlobIfNeeded } from '../utils/mediaCompress';
-import {
-  getReadQuotaSnapshot,
-  ReadQuotaSnapshot,
-  subscribeReadQuota,
-} from '../utils/quotaTracker';
 
 const CHAT_PROFILE_KEY = 'ludostar_secret_guest_v1';
 
@@ -375,75 +369,6 @@ function getDownloadFileName(msg: ChatMessage, mimeType: string): string {
   return `ludostar-${msg.type}-${ts}.${ext}`;
 }
 
-function formatCompactUnits(units: number): string {
-  if (units >= 10_000) return `${(units / 1000).toFixed(1)}k`;
-  if (units >= 1_000) return `${(units / 1000).toFixed(2)}k`;
-  return String(units);
-}
-
-const ReadQuotaCard: React.FC<{ quota: ReadQuotaSnapshot; compact?: boolean }> = ({
-  quota,
-  compact = false,
-}) => {
-  const isCritical = quota.exhausted || quota.remainingUnits <= 2500;
-  const isWarning = !isCritical && quota.remainingUnits <= 12000;
-  const barColor = isCritical
-    ? 'from-rose-500 to-rose-400'
-    : isWarning
-    ? 'from-amber-400 to-yellow-300'
-    : 'from-emerald-400 to-sky-400';
-  const badgeColor = isCritical
-    ? 'text-rose-200 bg-rose-500/20 border-rose-400/40'
-    : isWarning
-    ? 'text-amber-200 bg-amber-500/20 border-amber-400/40'
-    : 'text-emerald-200 bg-emerald-500/20 border-emerald-400/40';
-
-  return (
-    <div className="p-3.5 rounded-2xl liquid-glass space-y-2.5">
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0">
-          <Activity
-            className={`w-4 h-4 shrink-0 ${
-              isCritical ? 'text-rose-300' : isWarning ? 'text-amber-300' : 'text-emerald-300'
-            }`}
-          />
-          <span className="text-xs font-semibold text-white truncate">
-            Daily Read Units Left
-          </span>
-        </div>
-        <span
-          className={`px-2.5 py-0.5 rounded-full border font-mono-num text-[11px] font-bold shrink-0 ${badgeColor}`}
-        >
-          {quota.exhausted ? '0 left' : `${quota.remainingUnits.toLocaleString()} left`}
-        </span>
-      </div>
-
-      <div className="w-full h-2 rounded-full bg-white/10 overflow-hidden">
-        <div
-          className={`h-full rounded-full bg-gradient-to-r ${barColor} transition-all duration-300`}
-          style={{ width: `${Math.max(quota.exhausted ? 0 : 2, quota.percentLeft)}%` }}
-        />
-      </div>
-
-      <div className="flex items-center justify-between text-[10px] text-slate-300/85 font-mono-num gap-2">
-        <span>
-          Used: {quota.totalUsedUnits.toLocaleString()} / {quota.limit.toLocaleString()}
-          {quota.backgroundUsedUnits > 0 ? ` (Bg: ${quota.backgroundUsedUnits.toLocaleString()})` : ''}
-        </span>
-        <span className="text-sky-200 shrink-0">
-          Resets in {quota.resetCountdownLabel} ({quota.localResetTimeLabel})
-        </span>
-      </div>
-
-      {!compact && (
-        <p className="text-[10px] text-slate-300/75 leading-relaxed">
-          Media auto-compresses (photos 960px, videos 540px) &amp; caches on device to save read units. Limit is shared across active devices on the project.
-        </p>
-      )}
-    </div>
-  );
-};
-
 export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
   guestId,
   onExitToLudo,
@@ -528,13 +453,9 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
   const [versityMode, setVersityMode] = useState<boolean>(() => isVersityModeEnabled());
   const [pinNotice, setPinNotice] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
-  const [readQuota, setReadQuota] = useState<ReadQuotaSnapshot>(() => getReadQuotaSnapshot());
   const [refreshingCounts, setRefreshingCounts] = useState(false);
-
-  useEffect(() => {
-    setReadQuota(getReadQuotaSnapshot());
-    return subscribeReadQuota(setReadQuota);
-  }, []);
+  const [actionTargetMsg, setActionTargetMsg] = useState<ChatMessage | null>(null);
+  const [deletingMsgId, setDeletingMsgId] = useState<string | null>(null);
 
   const toggleVersityMode = () => {
     const next = !versityMode;
@@ -627,6 +548,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
   } | null>(null);
   const suppressClickUntilRef = useRef<number>(0);
   const highlightTimerRef = useRef<number | null>(null);
+  const longPressTimerRef = useRef<number | null>(null);
 
   // Gallery upload & Voice recording state
   const [uploadingMedia, setUploadingMedia] = useState(false);
@@ -659,6 +581,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
         notifyOnline,
       })
     );
+    window.dispatchEvent(new CustomEvent('ludostar-chat-prefs-changed'));
   }, [
     guestName,
     roomCode,
@@ -721,11 +644,13 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
   useEffect(() => {
     if (!isNativeAndroid() || !joinedRoom || !notifEnabled || !alwaysOn247) return;
     const status = getNativeNotificationStatus();
-    if (status.hasPermission && status.batteryIgnored) return;
+    if (status.hasPermission && status.batteryIgnored && status.exactAlarmAllowed) return;
     const promptedFlag = localStorage.getItem('ludostar_battery_prompted_v1');
     if (!status.hasPermission || !promptedFlag) {
       localStorage.setItem('ludostar_battery_prompted_v1', '1');
-      requestNativePermissions(!status.batteryIgnored && !promptedFlag);
+      requestNativePermissions(
+        (!status.batteryIgnored || !status.exactAlarmAllowed) && !promptedFlag
+      );
     }
   }, [joinedRoom, notifEnabled, alwaysOn247]);
 
@@ -934,12 +859,22 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
           for (const m of list) {
             if (m.guestId === effectiveGuestId) continue;
             const wasOnline = prevOnlineByMember.get(m.guestId);
-            if (wasOnline === false && m.online && prefs.panelNotification && document.visibilityState === 'hidden') {
-              void showLocalBackgroundNotification(
-                prefs.discreetMode ? 'Ludo Star' : m.guestName,
-                prefs.discreetMode ? 'Your match room is ready!' : 'Joined the chat online',
-                prefs.vibrationEnabled
-              );
+            if (wasOnline === false && m.online) {
+              soundFX.playMessageChime();
+              if (prefs.vibrationEnabled && typeof navigator !== 'undefined' && navigator.vibrate) {
+                navigator.vibrate([120, 60, 120]);
+              }
+              if (prefs.panelNotification && document.visibilityState === 'hidden') {
+                void showLocalBackgroundNotification(
+                  prefs.discreetMode ? 'Ludo Star' : m.guestName,
+                  prefs.discreetMode ? 'Your match room is ready!' : 'Joined the chat online',
+                  prefs.vibrationEnabled
+                );
+              } else if (document.visibilityState === 'visible') {
+                showTimedDownloadNotice(
+                  prefs.discreetMode ? 'Friend is online' : `${m.guestName} is online now`
+                );
+              }
             }
           }
         }
@@ -1271,6 +1206,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
       }
 
       let uploaded: { mediaId: string; mediaUrl: string; mimeType: string } | null = null;
+      let cloudError: unknown = null;
 
       // Prefer portable Cloud Firestore chunked media (<=10MB) so Web & APK both play seamlessly
       if (uploadBlob.size <= 10 * 1024 * 1024) {
@@ -1281,8 +1217,8 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
             blob: uploadBlob,
             mimeType: cleanMime,
           });
-        } catch {
-          // Fall through to Express upload if Firestore upload fails transiently
+        } catch (err) {
+          cloudError = err;
         }
       }
 
@@ -1342,6 +1278,11 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
         if (uploadBlob.size > 10 * 1024 * 1024) {
           throw new Error('Video is over 10 MB. Send a shorter clip under 10 MB so it plays on both Web and APK.');
         }
+        if (cloudError) {
+          throw new Error(
+            formatFirestoreErrorMessage(cloudError, 'Could not upload media to cloud. Check your connection.')
+          );
+        }
         throw new Error('Could not upload media to cloud. Check your connection.');
       }
 
@@ -1398,7 +1339,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     const clearFlagOnFocus = () => {
       window.setTimeout(() => {
         win.__ludostarPickingMedia = false;
-      }, 600);
+      }, 2200);
       window.removeEventListener('focus', clearFlagOnFocus);
     };
     window.addEventListener('focus', clearFlagOnFocus);
@@ -1694,6 +1635,26 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     await clearCloudMessages(roomCode).catch(() => {});
   };
 
+  const handleDeleteSingleMessage = async (msg: ChatMessage) => {
+    if (!roomCode || deletingMsgId) return;
+    setActionTargetMsg(null);
+    setDeletingMsgId(msg.id);
+    setMessages((prev) => prev.filter((m) => m.id !== msg.id));
+    if (activeSnap?.id === msg.id) setActiveSnap(null);
+    if (replyingTo?.id === msg.id) setReplyingTo(null);
+    try {
+      await deleteCloudMessages(roomCode, [msg.id]);
+      if (msg.mediaId && isFirestoreMediaUrl(msg.mediaUrl)) {
+        void deleteSingleCloudMedia(roomCode, msg.mediaId);
+      }
+      showTimedDownloadNotice(msg.senderId === effectiveGuestId ? 'Message unsent' : 'Message deleted');
+    } catch (err) {
+      setMediaError(formatFirestoreErrorMessage(err, 'Could not delete message.'));
+    } finally {
+      setDeletingMsgId(null);
+    }
+  };
+
   const handleSaveNickname = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleaned = nicknameInput.trim().slice(0, 24);
@@ -1772,7 +1733,9 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
         });
         setNotifEnabled(true);
       } else if (isNativeAndroid()) {
-        requestNativePermissions(!nativePermStatus.batteryIgnored);
+        requestNativePermissions(
+          !nativePermStatus.batteryIgnored || !nativePermStatus.exactAlarmAllowed
+        );
       }
       setNativePermStatus(getNativeNotificationStatus());
       setNotifStatusMsg(
@@ -2086,8 +2049,6 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
               </div>
             </div>
           )}
-
-          <ReadQuotaCard quota={readQuota} compact />
         </form>
       </div>
     );
@@ -2311,27 +2272,6 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
         </div>
 
         <div className="shrink-0 flex items-center gap-1.5 pl-2 border-l border-white/15">
-          <button
-            type="button"
-            onClick={() => {
-              setNicknameInput(guestName);
-              setNicknameSavedMsg(null);
-              setShowSettingsModal(true);
-            }}
-            title={`Est. ${readQuota.remainingUnits.toLocaleString()} / ${readQuota.limit.toLocaleString()} read units left today`}
-            className={`px-2 h-7 rounded-full border font-mono-num text-[10px] font-bold flex items-center gap-1 whitespace-nowrap shrink-0 transition active:scale-95 ${
-              readQuota.exhausted || readQuota.remainingUnits <= 2500
-                ? 'bg-rose-500/25 border-rose-400/45 text-rose-200'
-                : readQuota.remainingUnits <= 12000
-                ? 'bg-amber-500/20 border-amber-400/40 text-amber-200'
-                : 'liquid-glass-pill text-emerald-200'
-            }`}
-          >
-            <Activity className="w-2.5 h-2.5 shrink-0" />
-            <span>
-              {readQuota.exhausted ? '0 left' : `${formatCompactUnits(readQuota.remainingUnits)} left`}
-            </span>
-          </button>
           <span className="text-[11px] font-mono-num text-slate-300">
             {members.length}/{MAX_CHANNEL_MEMBERS}
           </span>
@@ -2411,7 +2351,15 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
           const swipeReady = dragX >= 44;
           const isHighlighted = highlightedMsgId === m.id;
 
+          const cancelLongPress = () => {
+            if (longPressTimerRef.current !== null) {
+              clearTimeout(longPressTimerRef.current);
+              longPressTimerRef.current = null;
+            }
+          };
+
           const finishSwipe = (pointerId: number, el?: HTMLElement | null) => {
+            cancelLongPress();
             const tr = swipeTrackerRef.current;
             if (!tr || tr.id !== m.id || tr.pointerId !== pointerId) return;
             if (el) {
@@ -2466,8 +2414,22 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
             <div
               key={m.id}
               data-msg-id={m.id}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                cancelLongPress();
+                setActionTargetMsg(m);
+              }}
               onPointerDown={(e) => {
                 if (e.pointerType === 'mouse' && e.button !== 0) return;
+                cancelLongPress();
+                longPressTimerRef.current = window.setTimeout(() => {
+                  longPressTimerRef.current = null;
+                  suppressClickUntilRef.current = Date.now() + 550;
+                  if (typeof navigator !== 'undefined' && navigator.vibrate) {
+                    navigator.vibrate(18);
+                  }
+                  setActionTargetMsg(m);
+                }, 450);
                 swipeTrackerRef.current = {
                   id: m.id,
                   msg: m,
@@ -2484,6 +2446,9 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                 if (!tr || tr.id !== m.id || tr.pointerId !== e.pointerId) return;
                 const dx = e.clientX - tr.startX;
                 const dy = e.clientY - tr.startY;
+                if (Math.hypot(dx, dy) > 8) {
+                  cancelLongPress();
+                }
                 if (tr.lockedAxis === 'none') {
                   if (Math.abs(dy) > 10 && Math.abs(dy) > Math.abs(dx)) {
                     tr.lockedAxis = 'y';
@@ -3158,7 +3123,9 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                 <div className="p-3.5 rounded-2xl liquid-glass flex items-center justify-between gap-2">
                   <div className="min-w-0">
                     <div className="text-[11px] font-semibold text-white">
-                      {nativePermStatus.hasPermission && nativePermStatus.batteryIgnored
+                      {nativePermStatus.hasPermission &&
+                      nativePermStatus.batteryIgnored &&
+                      nativePermStatus.exactAlarmAllowed
                         ? 'Android 24/7 Permissions Ready'
                         : 'Android Permission Needed'}
                     </div>
@@ -3167,7 +3134,9 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                         ? 'Allow notification popup & panel permission'
                         : !nativePermStatus.batteryIgnored
                         ? 'Allow unrestricted battery so alerts never stop'
-                        : 'Notification popup + unrestricted background granted'}
+                        : !nativePermStatus.exactAlarmAllowed
+                        ? 'Allow Alarms & Reminders so locked-screen alerts stay instant'
+                        : 'Notification popup + unrestricted background + exact alarms granted'}
                     </div>
                   </div>
                   <button
@@ -3179,12 +3148,16 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                       }, 500);
                     }}
                     className={`px-3.5 h-8 rounded-full text-[11px] font-bold shrink-0 transition ${
-                      nativePermStatus.hasPermission && nativePermStatus.batteryIgnored
+                      nativePermStatus.hasPermission &&
+                      nativePermStatus.batteryIgnored &&
+                      nativePermStatus.exactAlarmAllowed
                         ? 'bg-emerald-400/20 text-emerald-200 border border-emerald-300/40'
                         : 'bg-sky-500 hover:bg-sky-400 text-white'
                     }`}
                   >
-                    {nativePermStatus.hasPermission && nativePermStatus.batteryIgnored
+                    {nativePermStatus.hasPermission &&
+                    nativePermStatus.batteryIgnored &&
+                    nativePermStatus.exactAlarmAllowed
                       ? 'Granted'
                       : 'Allow Auto'}
                   </button>
@@ -3488,8 +3461,6 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
               </button>
             </div>
 
-            <ReadQuotaCard quota={readQuota} />
-
             <form onSubmit={(e) => void handleSaveNickname(e)} className="space-y-2">
               <label className="block text-xs font-semibold text-slate-200">
                 Your Nickname
@@ -3772,6 +3743,101 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                 Leave Channel
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Long-Press Hold Message Actions Modal (Unsend / Delete / Reply / Save) */}
+      {actionTargetMsg && (
+        <div
+          onClick={() => setActionTargetMsg(null)}
+          className="fixed inset-0 z-50 bg-black/65 backdrop-blur-md flex items-end sm:items-center justify-center p-4 pb-[max(1rem,env(safe-area-inset-bottom))]"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-xs rounded-[28px] liquid-glass-modal border border-white/20 p-4 space-y-2.5 shadow-2xl"
+          >
+            <div className="px-2 pb-2 border-b border-white/15">
+              <div className="text-[11px] font-bold text-sky-300 truncate">
+                {actionTargetMsg.senderId === effectiveGuestId ? 'Your message' : actionTargetMsg.senderName} ·{' '}
+                {formatTime(actionTargetMsg.createdAt)}
+              </div>
+              <div className="text-xs text-slate-200/90 truncate mt-0.5">
+                {actionTargetMsg.type === 'text'
+                  ? actionTargetMsg.text || 'Message'
+                  : actionTargetMsg.type === 'photo'
+                  ? actionTargetMsg.caption
+                    ? `Photo: ${actionTargetMsg.caption}`
+                    : 'Photo'
+                  : actionTargetMsg.type === 'video'
+                  ? actionTargetMsg.caption
+                    ? `Video: ${actionTargetMsg.caption}`
+                    : 'Video'
+                  : 'Voice message'}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                const target = actionTargetMsg;
+                setActionTargetMsg(null);
+                setReplyingTo(target);
+                window.setTimeout(() => messageInputRef.current?.focus({ preventScroll: true }), 40);
+              }}
+              className="w-full h-11 px-4 rounded-2xl liquid-glass hover:bg-white/[0.16] flex items-center gap-3 text-xs font-semibold text-white transition"
+            >
+              <Reply className="w-4 h-4 text-sky-300 shrink-0" />
+              <span>Reply</span>
+            </button>
+
+            {actionTargetMsg.mediaUrl && (
+              <button
+                type="button"
+                onClick={() => {
+                  const target = actionTargetMsg;
+                  setActionTargetMsg(null);
+                  void handleDownloadMedia(target);
+                }}
+                className="w-full h-11 px-4 rounded-2xl liquid-glass hover:bg-white/[0.16] flex items-center gap-3 text-xs font-semibold text-white transition"
+              >
+                <Download className="w-4 h-4 text-emerald-300 shrink-0" />
+                <span>
+                  Save{' '}
+                  {actionTargetMsg.type === 'video'
+                    ? 'Video'
+                    : actionTargetMsg.type === 'voice'
+                    ? 'Voice'
+                    : 'Photo'}
+                </span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              disabled={deletingMsgId === actionTargetMsg.id}
+              onClick={() => void handleDeleteSingleMessage(actionTargetMsg)}
+              className="w-full h-11 px-4 rounded-2xl bg-rose-500/25 hover:bg-rose-500/35 border border-rose-400/40 flex items-center gap-3 text-xs font-bold text-rose-200 transition disabled:opacity-50"
+            >
+              {deletingMsgId === actionTargetMsg.id ? (
+                <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+              ) : (
+                <Trash2 className="w-4 h-4 shrink-0" />
+              )}
+              <span>
+                {actionTargetMsg.senderId === effectiveGuestId
+                  ? 'Unsend (Delete for Everyone)'
+                  : 'Delete for Everyone'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActionTargetMsg(null)}
+              className="w-full h-10 rounded-2xl liquid-glass-pill hover:bg-white/[0.16] font-display font-semibold text-xs text-slate-200 transition"
+            >
+              Cancel
+            </button>
           </div>
         </div>
       )}

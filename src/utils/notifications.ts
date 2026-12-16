@@ -4,6 +4,7 @@ import { getApiUrl } from './network';
 export interface LudoAndroidBridgeApi {
   hasNotificationPermission: () => boolean;
   isBatteryOptimizationIgnored: () => boolean;
+  isExactAlarmAllowed?: () => boolean;
   requestNotificationPermissions: (includeBatteryPrompt: boolean) => void;
   syncNotificationConfig: (jsonConfig: string) => void;
   updateForegroundChatState: (inActiveChat: boolean, lastSeenMsgMs: number) => void;
@@ -44,17 +45,24 @@ export function isNativeAndroid(): boolean {
 export function getNativeNotificationStatus(): {
   hasPermission: boolean;
   batteryIgnored: boolean;
+  exactAlarmAllowed: boolean;
 } {
   if (!isNativeAndroid()) {
-    return { hasPermission: false, batteryIgnored: true };
+    return { hasPermission: false, batteryIgnored: true, exactAlarmAllowed: true };
   }
   try {
+    const bridge = window.LudoAndroidBridge;
+    const exactAlarmAllowed =
+      typeof bridge?.isExactAlarmAllowed === 'function'
+        ? Boolean(bridge.isExactAlarmAllowed())
+        : true;
     return {
-      hasPermission: Boolean(window.LudoAndroidBridge?.hasNotificationPermission()),
-      batteryIgnored: Boolean(window.LudoAndroidBridge?.isBatteryOptimizationIgnored()),
+      hasPermission: Boolean(bridge?.hasNotificationPermission()),
+      batteryIgnored: Boolean(bridge?.isBatteryOptimizationIgnored()),
+      exactAlarmAllowed,
     };
   } catch {
-    return { hasPermission: false, batteryIgnored: false };
+    return { hasPermission: false, batteryIgnored: false, exactAlarmAllowed: false };
   }
 }
 

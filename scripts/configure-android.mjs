@@ -25,8 +25,7 @@ const requiredPermissions = [
   'android.permission.VIBRATE',
   'android.permission.POST_NOTIFICATIONS',
   'android.permission.WAKE_LOCK',
-  'android.permission.FOREGROUND_SERVICE',
-  'android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING',
+  'android.permission.SCHEDULE_EXACT_ALARM',
   'android.permission.RECEIVE_BOOT_COMPLETED',
   'android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS',
 ];
@@ -63,7 +62,7 @@ if (!manifest.includes('android.hardware.camera')) {
 if (!manifest.includes('android:name=".ChatBackgroundService"')) {
   manifest = manifest.replace(
     /<\/application>/,
-    `        <service\n            android:name=".ChatBackgroundService"\n            android:enabled="true"\n            android:exported="false"\n            android:foregroundServiceType="remoteMessaging" />\n\n        <receiver\n            android:name=".BootReceiver"\n            android:enabled="true"\n            android:exported="true">\n            <intent-filter>\n                <action android:name="android.intent.action.BOOT_COMPLETED" />\n                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />\n            </intent-filter>\n        </receiver>\n    </application>`
+    `        <service\n            android:name=".ChatBackgroundService"\n            android:enabled="true"\n            android:exported="false" />\n\n        <service\n            android:name=".NotificationJobService"\n            android:permission="android.permission.BIND_JOB_SERVICE"\n            android:exported="false" />\n\n        <receiver\n            android:name=".ChatPollReceiver"\n            android:enabled="true"\n            android:exported="false" />\n\n        <receiver\n            android:name=".BootReceiver"\n            android:enabled="true"\n            android:exported="true">\n            <intent-filter>\n                <action android:name="android.intent.action.BOOT_COMPLETED" />\n                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />\n            </intent-filter>\n        </receiver>\n    </application>`
   );
 }
 

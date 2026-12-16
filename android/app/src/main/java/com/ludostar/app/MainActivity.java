@@ -2,6 +2,7 @@ package com.ludostar.app;
 
 import android.Manifest;
 import android.annotation.SuppressLint;
+import android.app.AlarmManager;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
@@ -40,6 +41,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        ChatBackgroundService.clearLegacyStickyNotification(this);
         requestRuntimeNotificationPermission(false);
     }
 
@@ -69,7 +71,36 @@ public class MainActivity extends BridgeActivity {
     public void onPause() {
         SharedPreferences prefs = getSharedPreferences(ChatBackgroundService.PREFS_NAME, MODE_PRIVATE);
         prefs.edit().putBoolean("activityActive", false).apply();
+        if (ChatBackgroundService.shouldRunService(prefs)) {
+            ChatBackgroundService.scheduleBackgroundAlarms(this);
+        }
         super.onPause();
+    }
+
+    @Override
+    public void onStop() {
+        SharedPreferences prefs = getSharedPreferences(ChatBackgroundService.PREFS_NAME, MODE_PRIVATE);
+        prefs.edit()
+            .putBoolean("activityActive", false)
+            .putBoolean("inActiveChat", false)
+            .apply();
+        if (ChatBackgroundService.shouldRunService(prefs)) {
+            ChatBackgroundService.schedulePollAlarm(this, 4_000L);
+        }
+        super.onStop();
+    }
+
+    @Override
+    public void onDestroy() {
+        SharedPreferences prefs = getSharedPreferences(ChatBackgroundService.PREFS_NAME, MODE_PRIVATE);
+        prefs.edit()
+            .putBoolean("activityActive", false)
+            .putBoolean("inActiveChat", false)
+            .apply();
+        if (ChatBackgroundService.shouldRunService(prefs)) {
+            ChatBackgroundService.schedulePollAlarm(this, 4_000L);
+        }
+        super.onDestroy();
     }
 
     @Override
@@ -100,6 +131,14 @@ public class MainActivity extends BridgeActivity {
         return pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
     }
 
+    private boolean checkExactAlarmAllowed() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            return true;
+        }
+        AlarmManager am = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
+        return am != null && am.canScheduleExactAlarms();
+    }
+
     @SuppressLint("BatteryLife")
     private void openBatteryOptimizationPrompt() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !checkBatteryOptimizationIgnored()) {
@@ -107,8 +146,18 @@ public class MainActivity extends BridgeActivity {
                 Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
                 intent.setData(Uri.parse("package:" + getPackageName()));
                 startActivity(intent);
+                return;
             } catch (Exception ignored) {
                 // Fallback safely on OEM ROMs without standard battery dialog
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !checkExactAlarmAllowed()) {
+            try {
+                Intent intent = new Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM);
+                intent.setData(Uri.parse("package:" + getPackageName()));
+                startActivity(intent);
+            } catch (Exception ignored) {
+                // ignore
             }
         }
     }
@@ -129,18 +178,21 @@ public class MainActivity extends BridgeActivity {
     }
 
     private void syncBackgroundServiceFromPrefs() {
+        ChatBackgroundService.clearLegacyStickyNotification(this);
         SharedPreferences prefs = getSharedPreferences(ChatBackgroundService.PREFS_NAME, MODE_PRIVATE);
         try {
             Intent serviceIntent = new Intent(this, ChatBackgroundService.class);
             if (ChatBackgroundService.shouldRunService(prefs)) {
+                ChatBackgroundService.scheduleBackgroundAlarms(this);
                 serviceIntent.setAction(ChatBackgroundService.ACTION_START_OR_SYNC);
-                ContextCompat.startForegroundService(this, serviceIntent);
+                startService(serviceIntent);
             } else {
+                ChatBackgroundService.cancelBackgroundAlarms(this);
                 serviceIntent.setAction(ChatBackgroundService.ACTION_STOP);
                 stopService(serviceIntent);
             }
         } catch (Exception ignored) {
-            // ignore
+            // Background alarms remain scheduled even if OEM restricts background startService
         }
     }
 
@@ -153,6 +205,11 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public boolean isBatteryOptimizationIgnored() {
             return checkBatteryOptimizationIgnored();
+        }
+
+        @JavascriptInterface
+        public boolean isExactAlarmAllowed() {
+            return checkExactAlarmAllowed();
         }
 
         @JavascriptInterface

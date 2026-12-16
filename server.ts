@@ -1171,14 +1171,8 @@ async function startServer() {
         viewedOnceBy: [],
       };
       room.messages.push(chatMsg);
-      if (room.messages.length > 200) {
-        room.messages = room.messages.slice(-200);
-      }
       if (!chatMsg.vanish) {
         cloudCh.messages.push(chatMsg);
-        if (cloudCh.messages.length > 200) {
-          cloudCh.messages = cloudCh.messages.slice(-200);
-        }
         cloudCh.updatedAt = Date.now();
         saveCloudStore();
       }
@@ -1530,9 +1524,6 @@ async function startServer() {
         };
 
         activeChatRoom.messages.push(chatMsg);
-        if (activeChatRoom.messages.length > 200) {
-          activeChatRoom.messages = activeChatRoom.messages.slice(-200);
-        }
 
         if (!chatMsg.vanish) {
           const cloudCh = getOrCreateCloudChannel(activeChatRoom.roomCode);
@@ -1542,9 +1533,6 @@ async function startServer() {
           cloudCh.memberNames[activeGuestId] = senderName;
           if (!cloudCh.messages.some((m) => m.id === chatMsg.id)) {
             cloudCh.messages.push(chatMsg);
-            if (cloudCh.messages.length > 200) {
-              cloudCh.messages = cloudCh.messages.slice(-200);
-            }
           }
           cloudCh.updatedAt = Date.now();
           saveCloudStore();

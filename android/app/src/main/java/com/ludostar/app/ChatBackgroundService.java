@@ -7,18 +7,21 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.app.job.JobInfo;
+import android.app.job.JobScheduler;
+import android.content.ComponentName;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
-import android.content.pm.ServiceInfo;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.media.AudioAttributes;
 import android.net.Uri;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
@@ -33,13 +36,12 @@ import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
-import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 import java.util.Set;
 import java.util.TimeZone;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -51,42 +53,45 @@ public class ChatBackgroundService extends Service {
     public static final String ACTION_START_OR_SYNC = "com.ludostar.app.ACTION_START_OR_SYNC";
     public static final String ACTION_STOP = "com.ludostar.app.ACTION_STOP";
 
-    private static final String CHANNEL_BG_SERVICE = "ludostar_bg_service";
+    private static final String LEGACY_CHANNEL_BG_SERVICE = "ludostar_bg_service";
     private static final String CHANNEL_CHAT_ALERTS = "ludostar_chat_alerts_v3";
-    private static final int SERVICE_NOTIF_ID = 7001;
+    private static final int LEGACY_SERVICE_NOTIF_ID = 7001;
+    private static final int POLL_ALARM_REQ_CODE = 7004;
+    private static final int JOB_ID = 7005;
 
     private static final String DEFAULT_PROJECT_ID = "symbolic-concept-x6t0w";
     private static final String DEFAULT_DATABASE_ID = "ai-studio-remixludostar-30495735-3cac-4747-90f8-778416cad215";
     private static final String DEFAULT_API_KEY = "AIzaSyCg5a1kxK-8HP3iDeZ6ctAMKG0cWgjdJuY";
 
     private ScheduledExecutorService scheduler;
-    private final Map<String, Boolean> memberOnlineCache = new HashMap<>();
-    private boolean membersInitialized = false;
-    private int pollTick = 0;
-    private volatile long quotaBackoffUntilMs = 0L;
+    private static final ExecutorService ONE_SHOT_EXECUTOR = Executors.newSingleThreadExecutor();
+    private static int pollTick = 0;
+    private static volatile long quotaBackoffUntilMs = 0L;
 
     @Override
     public void onCreate() {
         super.onCreate();
-        createNotificationChannels();
+        clearLegacyStickyNotification(this);
+        ensureAlertChannel(this);
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        clearLegacyStickyNotification(this);
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
-            stopForegroundCompat();
+            cancelBackgroundAlarms(this);
             stopSelf();
             return START_NOT_STICKY;
         }
 
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         if (!shouldRunService(prefs)) {
-            stopForegroundCompat();
+            cancelBackgroundAlarms(this);
             stopSelf();
             return START_NOT_STICKY;
         }
 
-        startForegroundCompat(buildServiceNotification(prefs));
+        scheduleBackgroundAlarms(this);
         ensurePollingStarted();
         return START_STICKY;
     }
@@ -101,7 +106,7 @@ public class ChatBackgroundService extends Service {
             .apply();
 
         if (shouldRunService(prefs)) {
-            scheduleRestart(1200L);
+            schedulePollAlarm(this, 8_000L);
         }
     }
 
@@ -110,7 +115,7 @@ public class ChatBackgroundService extends Service {
         stopPolling();
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         if (shouldRunService(prefs)) {
-            scheduleRestart(2000L);
+            schedulePollAlarm(this, 12_000L);
         }
         super.onDestroy();
     }
@@ -127,48 +132,136 @@ public class ChatBackgroundService extends Service {
         return enabled && alwaysOn247 && roomCode != null && roomCode.trim().length() >= 2;
     }
 
-    private void scheduleRestart(long delayMs) {
+    public static void clearLegacyStickyNotification(Context ctx) {
         try {
-            Intent restartIntent = new Intent(getApplicationContext(), ChatBackgroundService.class);
-            restartIntent.setAction(ACTION_START_OR_SYNC);
-            PendingIntent pi;
-            int flags = PendingIntent.FLAG_ONE_SHOT | PendingIntent.FLAG_IMMUTABLE;
+            NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            nm.cancel(LEGACY_SERVICE_NOTIF_ID);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                pi = PendingIntent.getForegroundService(getApplicationContext(), 7002, restartIntent, flags);
-            } else {
-                pi = PendingIntent.getService(getApplicationContext(), 7002, restartIntent, flags);
-            }
-            AlarmManager am = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
-            if (am != null) {
-                am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + delayMs, pi);
-            }
-        } catch (Exception ignored) {
-            // Keep START_STICKY fallback active
-        }
-    }
-
-    private void startForegroundCompat(Notification notif) {
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                startForeground(SERVICE_NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING);
-            } else {
-                startForeground(SERVICE_NOTIF_ID, notif);
-            }
-        } catch (Exception ignored) {
-            // Avoid ForegroundServiceStartNotAllowedException crash on restricted OEM builds
-        }
-    }
-
-    private void stopForegroundCompat() {
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                stopForeground(STOP_FOREGROUND_REMOVE);
-            } else {
-                stopForeground(true);
+                nm.deleteNotificationChannel(LEGACY_CHANNEL_BG_SERVICE);
             }
         } catch (Exception ignored) {
             // ignore
         }
+    }
+
+    public static void scheduleBackgroundAlarms(Context ctx) {
+        schedulePollAlarm(ctx, 8_000L);
+        schedulePeriodicJob(ctx);
+    }
+
+    public static void schedulePollAlarm(Context ctx, long delayMs) {
+        try {
+            SharedPreferences prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            if (!shouldRunService(prefs)) {
+                cancelBackgroundAlarms(ctx);
+                return;
+            }
+            Intent pollIntent = new Intent(ctx.getApplicationContext(), ChatPollReceiver.class);
+            int flags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
+            PendingIntent pi = PendingIntent.getBroadcast(
+                ctx.getApplicationContext(),
+                POLL_ALARM_REQ_CODE,
+                pollIntent,
+                flags
+            );
+            AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
+            if (am == null) return;
+            long triggerAt = SystemClock.elapsedRealtime() + delayMs;
+            boolean canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms();
+            if (canExact && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+            } else if (canExact) {
+                am.setExact(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+            } else {
+                am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+            }
+        } catch (Exception ignored) {
+            // ignore OEM alarm restrictions
+        }
+    }
+
+    public static void schedulePeriodicJob(Context ctx) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) return;
+        try {
+            JobScheduler js = (JobScheduler) ctx.getSystemService(Context.JOB_SCHEDULER_SERVICE);
+            if (js == null) return;
+            ComponentName component = new ComponentName(ctx, NotificationJobService.class);
+            JobInfo info = new JobInfo.Builder(JOB_ID, component)
+                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                .setPeriodic(15L * 60L * 1000L)
+                .setPersisted(true)
+                .build();
+            js.schedule(info);
+        } catch (Exception ignored) {
+            // ignore
+        }
+    }
+
+    public static void cancelBackgroundAlarms(Context ctx) {
+        try {
+            Intent pollIntent = new Intent(ctx.getApplicationContext(), ChatPollReceiver.class);
+            int flags = PendingIntent.FLAG_NO_CREATE | PendingIntent.FLAG_IMMUTABLE;
+            PendingIntent pi = PendingIntent.getBroadcast(
+                ctx.getApplicationContext(),
+                POLL_ALARM_REQ_CODE,
+                pollIntent,
+                flags
+            );
+            AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
+            if (am != null && pi != null) {
+                am.cancel(pi);
+                pi.cancel();
+            }
+        } catch (Exception ignored) {
+            // ignore
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            try {
+                JobScheduler js = (JobScheduler) ctx.getSystemService(Context.JOB_SCHEDULER_SERVICE);
+                if (js != null) {
+                    js.cancel(JOB_ID);
+                }
+            } catch (Exception ignored) {
+                // ignore
+            }
+        }
+    }
+
+    public static void pollNowAsync(Context ctx, Runnable onComplete) {
+        Context appCtx = ctx.getApplicationContext();
+        PowerManager.WakeLock heldLock = null;
+        try {
+            PowerManager pm = (PowerManager) appCtx.getSystemService(Context.POWER_SERVICE);
+            if (pm != null) {
+                heldLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LudoStar:BgPollWake");
+                heldLock.setReferenceCounted(false);
+                heldLock.acquire(15_000L);
+            }
+        } catch (Exception ignored) {
+            heldLock = null;
+        }
+        final PowerManager.WakeLock wakeLock = heldLock;
+        ONE_SHOT_EXECUTOR.execute(() -> {
+            try {
+                pollOnceForContext(appCtx, false);
+            } catch (Exception ignored) {
+                // keep quiet
+            } finally {
+                if (wakeLock != null) {
+                    try {
+                        if (wakeLock.isHeld()) wakeLock.release();
+                    } catch (Exception ignored) {
+                        // ignore
+                    }
+                }
+                if (onComplete != null) {
+                    onComplete.run();
+                }
+            }
+        });
     }
 
     private static Uri getNotificationSoundUri(Context ctx) {
@@ -177,25 +270,15 @@ public class ChatBackgroundService extends Service {
         );
     }
 
-    private void createNotificationChannels() {
+    private static void ensureAlertChannel(Context ctx) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
-        NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm == null) return;
 
         nm.deleteNotificationChannel("ludostar_chat_alerts_v2");
+        if (nm.getNotificationChannel(CHANNEL_CHAT_ALERTS) != null) return;
 
-        NotificationChannel bgChannel = new NotificationChannel(
-            CHANNEL_BG_SERVICE,
-            "Ludo Star Background Sync",
-            NotificationManager.IMPORTANCE_MIN
-        );
-        bgChannel.setDescription("Keeps Ludo Star chat notifications active 24/7");
-        bgChannel.setShowBadge(false);
-        bgChannel.enableVibration(false);
-        bgChannel.setSound(null, null);
-        nm.createNotificationChannel(bgChannel);
-
-        Uri soundUri = getNotificationSoundUri(this);
+        Uri soundUri = getNotificationSoundUri(ctx);
         AudioAttributes audioAttr = new AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_NOTIFICATION)
             .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
@@ -216,34 +299,12 @@ public class ChatBackgroundService extends Service {
         nm.createNotificationChannel(alertChannel);
     }
 
-    private Notification buildServiceNotification(SharedPreferences prefs) {
-        boolean discreet = prefs.getBoolean("discreetMode", false);
-        Intent launchIntent = new Intent(this, MainActivity.class);
-        launchIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        PendingIntent pi = PendingIntent.getActivity(
-            this,
-            101,
-            launchIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
-        );
-
-        return new NotificationCompat.Builder(this, CHANNEL_BG_SERVICE)
-            .setSmallIcon(android.R.drawable.stat_notify_chat)
-            .setContentTitle("Ludo Star")
-            .setContentText(discreet ? "Match notifications active" : "24/7 notifications active")
-            .setOngoing(true)
-            .setSilent(true)
-            .setPriority(NotificationCompat.PRIORITY_MIN)
-            .setContentIntent(pi)
-            .build();
-    }
-
     private synchronized void ensurePollingStarted() {
         if (scheduler != null && !scheduler.isShutdown()) {
             return;
         }
         scheduler = Executors.newSingleThreadScheduledExecutor();
-        scheduler.scheduleWithFixedDelay(this::pollOnceSafe, 5L, 60L, TimeUnit.SECONDS);
+        scheduler.scheduleWithFixedDelay(this::pollOnceSafe, 1L, 5L, TimeUnit.SECONDS);
     }
 
     private synchronized void stopPolling() {
@@ -255,17 +316,16 @@ public class ChatBackgroundService extends Service {
 
     private void pollOnceSafe() {
         try {
-            pollOnce();
+            pollOnceForContext(this, false);
         } catch (Exception ignored) {
             // Never crash background poller on transient errors
         }
     }
 
-    private void pollOnce() {
-        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+    private static void pollOnceForContext(Context ctx, boolean forceOnlinePoll) {
+        SharedPreferences prefs = ctx.getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         if (!shouldRunService(prefs)) {
-            stopForegroundCompat();
-            stopSelf();
+            cancelBackgroundAlarms(ctx);
             return;
         }
 
@@ -277,7 +337,7 @@ public class ChatBackgroundService extends Service {
         boolean activityActive = prefs.getBoolean("activityActive", false);
         boolean inActiveChat = prefs.getBoolean("inActiveChat", false);
         boolean activelyViewingChat = activityActive && inActiveChat;
-        // Foreground WebView onSnapshot already handles real-time updates while actively viewing chat
+        // Foreground WebView onSnapshot already handles real-time alerts while active inside chat
         if (activelyViewingChat) {
             return;
         }
@@ -302,8 +362,9 @@ public class ChatBackgroundService extends Service {
         boolean vibration = prefs.getBoolean("vibration", true);
         boolean notifyOnline = prefs.getBoolean("notifyOnline", true);
 
-        // 1. Poll strictly newer messages from Firestore REST API (every 60s while backgrounded)
+        // 1. Poll strictly newer messages from Firestore REST API (every 5s while service runs, or on alarm wake)
         pollMessages(
+            ctx,
             prefs,
             projectId,
             databaseId,
@@ -319,10 +380,11 @@ public class ChatBackgroundService extends Service {
             vibration
         );
 
-        // 2. Poll partner online presence only every ~20 minutes while backgrounded
+        // 2. Poll partner online presence every 3rd wake (~24s in background)
         pollTick++;
-        if (notifyOnline && panelNotification && !discreetMode && pollTick % 20 == 0) {
+        if (notifyOnline && panelNotification && (forceOnlinePoll || pollTick % 3 == 0)) {
             pollMembersOnline(
+                ctx,
                 prefs,
                 projectId,
                 databaseId,
@@ -330,12 +392,14 @@ public class ChatBackgroundService extends Service {
                 roomCode,
                 guestId,
                 false,
+                discreetMode,
                 vibration
             );
         }
     }
 
-    private void pollMessages(
+    private static void pollMessages(
+        Context ctx,
         SharedPreferences prefs,
         String projectId,
         String databaseId,
@@ -485,7 +549,7 @@ public class ChatBackgroundService extends Service {
                 }
 
                 int notifId = 8000 + Math.abs(msgId.hashCode() % 100000);
-                showPopupNotification(this, title, body, vibration, notifId);
+                showPopupNotification(ctx, title, body, vibration, notifId);
             }
 
             if (newestMs > lastNotifiedMs || idsChanged) {
@@ -499,7 +563,8 @@ public class ChatBackgroundService extends Service {
         }
     }
 
-    private void pollMembersOnline(
+    private static void pollMembersOnline(
+        Context ctx,
         SharedPreferences prefs,
         String projectId,
         String databaseId,
@@ -507,6 +572,7 @@ public class ChatBackgroundService extends Service {
         String roomCode,
         String guestId,
         boolean activelyViewingChat,
+        boolean discreetMode,
         boolean vibration
     ) {
         HttpURLConnection conn = null;
@@ -543,6 +609,14 @@ public class ChatBackgroundService extends Service {
             }
             recordBgReadUnits(prefs, Math.max(1, docs.length()));
 
+            boolean initialized = prefs.getBoolean("membersOnlineInitialized", false);
+            JSONObject cachedMap;
+            try {
+                cachedMap = new JSONObject(prefs.getString("memberOnlineMap", "{}"));
+            } catch (Exception e) {
+                cachedMap = new JSONObject();
+            }
+
             for (int i = 0; i < docs.length(); i++) {
                 JSONObject doc = docs.optJSONObject(i);
                 if (doc == null) continue;
@@ -556,21 +630,26 @@ public class ChatBackgroundService extends Service {
 
                 if (memberId.isEmpty() || memberId.equals(guestId)) continue;
 
-                Boolean prev = memberOnlineCache.get(memberId);
-                memberOnlineCache.put(memberId, isOnline);
+                boolean hadPrev = cachedMap.has(memberId);
+                boolean prev = cachedMap.optBoolean(memberId, false);
+                cachedMap.put(memberId, isOnline);
 
-                if (membersInitialized && prev != null && !prev && isOnline && !activelyViewingChat) {
+                if (initialized && hadPrev && !prev && isOnline && !activelyViewingChat) {
                     int notifId = 9000 + Math.abs(memberId.hashCode() % 10000);
                     showPopupNotification(
-                        this,
-                        memberName,
-                        "Came online in chat",
+                        ctx,
+                        discreetMode ? "Ludo Star" : memberName,
+                        discreetMode ? "Your match room is ready!" : "Came online in chat",
                         vibration,
                         notifId
                     );
                 }
             }
-            membersInitialized = true;
+
+            prefs.edit()
+                .putBoolean("membersOnlineInitialized", true)
+                .putString("memberOnlineMap", cachedMap.toString())
+                .apply();
         } catch (Exception ignored) {
             // ignore
         } finally {
@@ -595,26 +674,8 @@ public class ChatBackgroundService extends Service {
         NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm == null) return;
 
+        ensureAlertChannel(ctx);
         Uri soundUri = getNotificationSoundUri(ctx);
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm.getNotificationChannel(CHANNEL_CHAT_ALERTS) == null) {
-            nm.deleteNotificationChannel("ludostar_chat_alerts_v2");
-            AudioAttributes audioAttr = new AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_NOTIFICATION)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                .build();
-            NotificationChannel alertChannel = new NotificationChannel(
-                CHANNEL_CHAT_ALERTS,
-                "Chat Messages & Alerts",
-                NotificationManager.IMPORTANCE_HIGH
-            );
-            alertChannel.enableLights(true);
-            alertChannel.enableVibration(true);
-            alertChannel.setVibrationPattern(new long[]{0L, 160L, 80L, 160L});
-            alertChannel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
-            alertChannel.setSound(soundUri, audioAttr);
-            nm.createNotificationChannel(alertChannel);
-        }
 
         Intent launchIntent = new Intent(ctx, MainActivity.class);
         launchIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
@@ -637,9 +698,10 @@ public class ChatBackgroundService extends Service {
             .setContentTitle(title)
             .setContentText(body)
             .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setDefaults(Notification.DEFAULT_LIGHTS)
             .setAutoCancel(true)
             .setContentIntent(pi)
             .setSound(soundUri);
@@ -654,6 +716,24 @@ public class ChatBackgroundService extends Service {
         }
 
         nm.notify(notifId, builder.build());
+
+        // Briefly light up locked screen so incoming message alerts appear immediately even while locked
+        try {
+            PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+            if (pm != null && !pm.isInteractive()) {
+                @SuppressWarnings("deprecation")
+                PowerManager.WakeLock screenLock = pm.newWakeLock(
+                    PowerManager.SCREEN_BRIGHT_WAKE_LOCK
+                        | PowerManager.ACQUIRE_CAUSES_WAKEUP
+                        | PowerManager.ON_AFTER_RELEASE,
+                    "LudoStar:NotifWake"
+                );
+                screenLock.setReferenceCounted(false);
+                screenLock.acquire(3500L);
+            }
+        } catch (Exception ignored) {
+            // ignore on restricted OEM builds
+        }
     }
 
     private static Set<String> loadNotifiedIds(SharedPreferences prefs) {

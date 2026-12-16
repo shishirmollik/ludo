@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from 'react';
 import { Delete, X } from 'lucide-react';
-import { soundFX } from '../utils/sound';
 
 export const PIN_HASH_KEY = 'ludostar_vault_pin_hash_v1';
 export const PIN_ENABLED_KEY = 'ludostar_vault_pin_enabled_v1';
@@ -113,7 +112,6 @@ export const PinLockModal: React.FC<PinLockModalProps> = ({
         localStorage.setItem(PIN_HASH_KEY, hashed);
         setChatPinRequired(true);
         setSavedHash(hashed);
-        soundFX.playUnlock();
         onSuccess();
         return;
       }
@@ -121,7 +119,6 @@ export const PinLockModal: React.FC<PinLockModalProps> = ({
       if (step === 'enter' && savedHash) {
         const hashed = await hashPin(pin);
         if (hashed === savedHash) {
-          soundFX.playUnlock();
           onSuccess();
         } else {
           triggerError('Incorrect 4-digit PIN');
