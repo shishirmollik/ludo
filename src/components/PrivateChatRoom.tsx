@@ -77,6 +77,7 @@ import {
   saveCloudMessage,
   subscribeToChannelRealtime,
   updateCloudMemberPresence,
+  updateCloudMemberTyping,
   updateCloudVanishConfig,
   uploadMediaToCloud,
 } from '../utils/cloudChat';
@@ -532,7 +533,10 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const messageInputRef = useRef<HTMLInputElement | null>(null);
   const typingTimeoutRef = useRef<number | null>(null);
+  const lastCloudTypingSentAtRef = useRef<number>(0);
+  const cloudTypingActiveRef = useRef<boolean>(false);
   const partnerTypingTimersRef = useRef<Record<string, number>>({});
+  const cloudTypingTimersRef = useRef<Record<string, number>>({});
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const replyingToRef = useRef<ChatMessage | null>(null);
   useEffect(() => {
@@ -817,6 +821,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     let initialMessagesLoaded = false;
     const knownMessageIds = new Set<string>();
     const prevOnlineByMember = new Map<string, boolean>();
+    const prevTypingUntilByMember = new Map<string, number>();
     let initialMembersLoaded = false;
     let sawSelfInChannel = false;
 
@@ -891,8 +896,53 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
         for (const m of list) {
           prevOnlineByMember.set(m.guestId, m.online);
         }
+        const wasMembersInitialized = initialMembersLoaded;
         initialMembersLoaded = true;
         setMembers(list);
+
+        // Sync real-time Firestore typing state (clock-skew safe across APK & Web)
+        const now = Date.now();
+        for (const m of list) {
+          if (m.guestId === effectiveGuestId) continue;
+          const nextUntil = m.typingUntilMs || 0;
+          const prevUntil = prevTypingUntilByMember.get(m.guestId) ?? 0;
+          prevTypingUntilByMember.set(m.guestId, nextUntil);
+
+          const isFreshHeartbeat = wasMembersInitialized && nextUntil > 0 && nextUntil !== prevUntil;
+          const remaining = isFreshHeartbeat ? 5200 : nextUntil - now;
+          const displayName = m.guestName?.trim() || 'Friend';
+
+          if (nextUntil === 0 || (!isFreshHeartbeat && remaining <= 0)) {
+            if (cloudTypingTimersRef.current[m.guestId]) {
+              clearTimeout(cloudTypingTimersRef.current[m.guestId]);
+              delete cloudTypingTimersRef.current[m.guestId];
+            }
+            if (!partnerTypingTimersRef.current[m.guestId]) {
+              setTypingUsers((prev) => {
+                if (!prev[m.guestId]) return prev;
+                const next = { ...prev };
+                delete next[m.guestId];
+                return next;
+              });
+            }
+          } else if (isFreshHeartbeat || !cloudTypingTimersRef.current[m.guestId]) {
+            if (cloudTypingTimersRef.current[m.guestId]) {
+              clearTimeout(cloudTypingTimersRef.current[m.guestId]);
+            }
+            setTypingUsers((prev) =>
+              prev[m.guestId] === displayName ? prev : { ...prev, [m.guestId]: displayName }
+            );
+            cloudTypingTimersRef.current[m.guestId] = window.setTimeout(() => {
+              delete cloudTypingTimersRef.current[m.guestId];
+              setTypingUsers((prev) => {
+                if (!prev[m.guestId]) return prev;
+                const next = { ...prev };
+                delete next[m.guestId];
+                return next;
+              });
+            }, Math.max(2000, Math.min(remaining, 6000)));
+          }
+        }
       },
       onMessages: (list) => {
         setConnected(true);
@@ -1074,6 +1124,13 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
       if (reconnectTimer !== null) clearTimeout(reconnectTimer);
       Object.values(partnerTypingTimersRef.current).forEach((timerId) => clearTimeout(timerId));
       partnerTypingTimersRef.current = {};
+      Object.values(cloudTypingTimersRef.current).forEach((timerId) => clearTimeout(timerId));
+      cloudTypingTimersRef.current = {};
+      if (typingTimeoutRef.current !== null) {
+        clearTimeout(typingTimeoutRef.current);
+        typingTimeoutRef.current = null;
+      }
+      cloudTypingActiveRef.current = false;
 
       unsubFirestore();
       void updateCloudMemberPresence({
@@ -1145,6 +1202,18 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     if (wsRef.current?.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: 'chat:typing', isTyping: false }));
     }
+    if (typingTimeoutRef.current !== null) {
+      clearTimeout(typingTimeoutRef.current);
+      typingTimeoutRef.current = null;
+    }
+    if (cloudTypingActiveRef.current) {
+      cloudTypingActiveRef.current = false;
+      void updateCloudMemberTyping({
+        channelCode: roomCode,
+        guestId: effectiveGuestId,
+        isTyping: false,
+      });
+    }
 
     const msg: ChatMessage = {
       id: msgId,
@@ -1186,12 +1255,47 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
 
   const handleTyping = (val: string) => {
     setTextInput(val);
+    const active = val.trim().length > 0;
     if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: 'chat:typing', isTyping: val.length > 0 }));
-      if (typingTimeoutRef.current !== null) clearTimeout(typingTimeoutRef.current);
+      wsRef.current.send(JSON.stringify({ type: 'chat:typing', isTyping: active }));
+    }
+
+    if (typingTimeoutRef.current !== null) {
+      clearTimeout(typingTimeoutRef.current);
+      typingTimeoutRef.current = null;
+    }
+
+    if (active && roomCode) {
+      const now = Date.now();
+      if (!cloudTypingActiveRef.current || now - lastCloudTypingSentAtRef.current >= 2200) {
+        lastCloudTypingSentAtRef.current = now;
+        cloudTypingActiveRef.current = true;
+        void updateCloudMemberTyping({
+          channelCode: roomCode,
+          guestId: effectiveGuestId,
+          isTyping: true,
+        });
+      }
       typingTimeoutRef.current = window.setTimeout(() => {
-        wsRef.current?.send(JSON.stringify({ type: 'chat:typing', isTyping: false }));
-      }, 1800);
+        if (wsRef.current?.readyState === WebSocket.OPEN) {
+          wsRef.current.send(JSON.stringify({ type: 'chat:typing', isTyping: false }));
+        }
+        if (cloudTypingActiveRef.current) {
+          cloudTypingActiveRef.current = false;
+          void updateCloudMemberTyping({
+            channelCode: roomCode,
+            guestId: effectiveGuestId,
+            isTyping: false,
+          });
+        }
+      }, 2200);
+    } else if (!active && roomCode && cloudTypingActiveRef.current) {
+      cloudTypingActiveRef.current = false;
+      void updateCloudMemberTyping({
+        channelCode: roomCode,
+        guestId: effectiveGuestId,
+        isTyping: false,
+      });
     }
   };
 
@@ -1351,7 +1455,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     const clearFlagOnFocus = () => {
       window.setTimeout(() => {
         win.__ludostarPickingMedia = false;
-      }, 2200);
+      }, 3000);
       window.removeEventListener('focus', clearFlagOnFocus);
     };
     window.addEventListener('focus', clearFlagOnFocus);
@@ -1361,9 +1465,12 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
   const handleGalleryFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const win = window as Window & { __ludostarPickingMedia?: boolean };
     win.__ludostarPickingMedia = false;
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
+    const inputEl = e.currentTarget;
+    const file = inputEl.files?.[0];
+    if (!file) {
+      inputEl.value = '';
+      return;
+    }
 
     const lowerName = file.name.toLowerCase();
     const isImage =
@@ -1371,10 +1478,12 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     const isVideo =
       file.type.startsWith('video/') || /\.(mp4|mov|webm|m4v|3gp|mkv)$/i.test(lowerName);
     if (!isImage && !isVideo) {
+      inputEl.value = '';
       setMediaError('Please select a photo or video file.');
       return;
     }
     if (file.size > 44 * 1024 * 1024) {
+      inputEl.value = '';
       setMediaError('File is too large (max 44 MB).');
       return;
     }
@@ -1383,21 +1492,33 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     const normalizedMime = normalizePlayableMimeType(file.type || fallbackMime);
     setMediaError(null);
     setUploadingMedia(true);
-    setUploadingStatusText(isVideo ? 'Compressing video...' : 'Compressing photo...');
+    setUploadingStatusText(isVideo ? 'Preparing video...' : 'Preparing photo...');
     try {
-      let finalBlob: Blob = file;
+      // Materialize Android content:// URI bytes into memory BEFORE clearing the <input>
+      const fileBytes = await file.arrayBuffer();
+      inputEl.value = '';
+      const safeSourceBlob = new Blob([fileBytes], { type: normalizedMime });
+      if (safeSourceBlob.size === 0) {
+        throw new Error('Selected file could not be read. Please try again.');
+      }
+
+      setUploadingStatusText(isVideo ? 'Compressing video...' : 'Compressing photo...');
+      let finalBlob: Blob = safeSourceBlob;
       let finalMime = normalizedMime;
       let finalDurationSec: number | undefined;
 
       if (isImage) {
-        const compressed = await compressImageBlob(file, 960, 0.72);
+        let compressed = await compressImageBlob(safeSourceBlob, 960, 0.72);
+        if (compressed.blob.size > 4 * 1024 * 1024) {
+          compressed = await compressImageBlob(compressed.blob, 720, 0.6);
+        }
         finalBlob = compressed.blob;
         finalMime = compressed.mimeType;
       } else if (isVideo) {
-        const compressed = await compressVideoBlobIfNeeded(file, normalizedMime, {
+        const compressed = await compressVideoBlobIfNeeded(safeSourceBlob, normalizedMime, {
           maxLongSide: 540,
-          videoBitsPerSecond: 500_000,
-          minBytesToCompress: 1_300_000,
+          videoBitsPerSecond: 480_000,
+          minBytesToCompress: 1_200_000,
         });
         finalBlob = compressed.blob;
         finalMime = compressed.mimeType;
@@ -1414,6 +1535,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
         durationSec: finalDurationSec,
       });
     } catch (err) {
+      inputEl.value = '';
       setMediaError(err instanceof Error ? err.message : 'Failed to send media.');
     } finally {
       setUploadingMedia(false);
@@ -2136,7 +2258,9 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
             <div className="text-[11px] text-slate-300/80 truncate flex items-center gap-1.5 leading-tight mt-0.5">
               <span
                 className={
-                  partners.length >= 2
+                  typingNames.length > 0
+                    ? 'text-sky-300 font-medium italic'
+                    : partners.length >= 2
                     ? onlineCount > 1
                       ? 'text-emerald-300 font-medium'
                       : 'text-slate-300/80'
@@ -2149,7 +2273,11 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                     : 'text-slate-300/80'
                 }
               >
-                {partners.length >= 2
+                {typingNames.length > 0
+                  ? typingNames.length === 1
+                    ? `${typingNames[0]} is typing...`
+                    : `${typingNames.join(' & ')} are typing...`
+                  : partners.length >= 2
                   ? `${onlineCount}/${MAX_CHANNEL_MEMBERS} online`
                   : primaryPartner
                   ? primaryPartner.online

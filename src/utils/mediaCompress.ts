@@ -36,16 +36,30 @@ export async function compressImageBlob(
 
   const objectUrl = URL.createObjectURL(blob);
   try {
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error('Image decode failed'));
-      el.src = objectUrl;
-    });
+    let source: CanvasImageSource | null = null;
+    let natW = 0;
+    let natH = 0;
 
-    const natW = img.naturalWidth || img.width;
-    const natH = img.naturalHeight || img.height;
-    if (!natW || !natH) {
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('Image decode failed'));
+        el.src = objectUrl;
+      });
+      natW = img.naturalWidth || img.width;
+      natH = img.naturalHeight || img.height;
+      source = img;
+    } catch {
+      if (typeof createImageBitmap === 'function') {
+        const bmp = await createImageBitmap(blob);
+        natW = bmp.width;
+        natH = bmp.height;
+        source = bmp;
+      }
+    }
+
+    if (!source || !natW || !natH) {
       return { blob, mimeType: rawMime, compressed: false };
     }
 
@@ -66,7 +80,10 @@ export async function compressImageBlob(
 
     ctx.fillStyle = '#09090b';
     ctx.fillRect(0, 0, width, height);
-    ctx.drawImage(img, 0, 0, width, height);
+    ctx.drawImage(source, 0, 0, width, height);
+    if ('close' in source && typeof (source as ImageBitmap).close === 'function') {
+      (source as ImageBitmap).close();
+    }
 
     const outBlob = await new Promise<Blob | null>((resolve) => {
       canvas.toBlob((res) => resolve(res), 'image/jpeg', quality);
@@ -112,6 +129,8 @@ export async function compressVideoBlobIfNeeded(
 
   const objectUrl = URL.createObjectURL(blob);
   const videoEl = document.createElement('video');
+  videoEl.muted = true;
+  videoEl.defaultMuted = true;
   videoEl.playsInline = true;
   videoEl.preload = 'auto';
   videoEl.src = objectUrl;
@@ -122,7 +141,7 @@ export async function compressVideoBlobIfNeeded(
 
   try {
     await new Promise<void>((resolve, reject) => {
-      const timeout = window.setTimeout(() => reject(new Error('Metadata timeout')), 7000);
+      const timeout = window.setTimeout(() => reject(new Error('Metadata timeout')), 8000);
       videoEl.onloadedmetadata = () => {
         window.clearTimeout(timeout);
         resolve();
@@ -137,8 +156,8 @@ export async function compressVideoBlobIfNeeded(
     const vw = videoEl.videoWidth;
     const vh = videoEl.videoHeight;
 
-    // Allow compressing longer clips (up to 75s) when raw size exceeds ~9.5MB so it fits under 10MB Firestore cap
-    const maxCompressSec = blob.size > 9_500_000 ? 75 : 35;
+    // Allow compressing longer clips (up to 90s) when raw size exceeds ~9MB so it fits under 10MB Firestore cap
+    const maxCompressSec = blob.size > 8_500_000 ? 90 : 45;
     if (vw <= 0 || vh <= 0 || duration <= 0 || duration > maxCompressSec) {
       return {
         blob,
@@ -148,7 +167,8 @@ export async function compressVideoBlobIfNeeded(
       };
     }
 
-    const { width, height } = getUncroppedDimensions(vw, vh, maxLongSide);
+    const targetSide = blob.size > 9_000_000 ? Math.min(maxLongSide, 480) : maxLongSide;
+    const { width, height } = getUncroppedDimensions(vw, vh, targetSide);
     const canvas = document.createElement('canvas');
     canvas.width = width;
     canvas.height = height;
@@ -163,7 +183,6 @@ export async function compressVideoBlobIfNeeded(
       return { blob, mimeType: cleanMime, durationSec: Math.round(duration), compressed: false };
     }
 
-    videoEl.muted = true;
     try {
       const capFn = (videoEl as HTMLVideoElement & { captureStream?: () => MediaStream; mozCaptureStream?: () => MediaStream }).captureStream
         || (videoEl as HTMLVideoElement & { mozCaptureStream?: () => MediaStream }).mozCaptureStream;
@@ -177,10 +196,11 @@ export async function compressVideoBlobIfNeeded(
 
     const recordingStream = new MediaStream(tracks);
     const preferredTypes = [
+      'video/webm;codecs=vp8,opus',
+      'video/webm;codecs=vp8',
+      'video/webm',
       'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
       'video/mp4;codecs=h264,aac',
-      'video/webm;codecs=vp8,opus',
-      'video/webm',
       'video/mp4',
     ];
     const supportedMime =

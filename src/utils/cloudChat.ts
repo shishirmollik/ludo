@@ -16,6 +16,7 @@ import {
   updateDoc,
   writeBatch,
 } from 'firebase/firestore';
+import firebaseConfig from '../../firebase-applet-config.json';
 import { db, handleFirestoreError, isQuotaExceededError, OperationType } from '../firebase';
 import { ChatMember, ChatMessage } from '../types';
 import {
@@ -27,7 +28,8 @@ import {
 
 export const MAX_CHANNEL_MEMBERS = 3;
 const FIRESTORE_MEDIA_PREFIX = 'firestore://';
-const FIRESTORE_CHUNK_RAW_BYTES = 345 * 1024; // ~460KB base64 per chunk, up to 30 chunks (~10.3MB)
+const FIRESTORE_CHUNK_RAW_BYTES = 220 * 1024; // ~294KB base64 per chunk, up to 48 chunks (~10.5MB)
+const MAX_FIRESTORE_MEDIA_CHUNKS = 48;
 const MAX_FIRESTORE_MEDIA_BYTES = 10 * 1024 * 1024; // 10MB cap matching firestore.rules
 
 const cloudMediaObjectUrlCache = new Map<string, string>();
@@ -376,9 +378,28 @@ export async function updateCloudMemberPresence(params: {
       guestName: cleanName,
       online: params.online,
       lastSeenAt: serverTimestamp(),
+      ...(params.online ? {} : { typingUntilMs: 0 }),
     });
   } catch {
     // ignore transient presence errors when member left or channel is transitioning
+  }
+}
+
+export async function updateCloudMemberTyping(params: {
+  channelCode: string;
+  guestId: string;
+  isTyping: boolean;
+}): Promise<void> {
+  const code = normalizeChannelCode(params.channelCode);
+  const cleanGuestId = sanitizeDeviceGuestId(params.guestId);
+  if (!code || !cleanGuestId) return;
+  try {
+    await updateDoc(doc(db, 'channels', code, 'members', cleanGuestId), {
+      typingUntilMs: params.isTyping ? Date.now() + 5200 : 0,
+      lastSeenAt: serverTimestamp(),
+    });
+  } catch {
+    // ignore transient typing sync errors
   }
 }
 
@@ -573,55 +594,134 @@ export async function uploadMediaToCloud(params: {
     chunks.push(uint8ToBase64(slice));
   }
 
-  if (chunks.length > 30) {
+  if (chunks.length > MAX_FIRESTORE_MEDIA_CHUNKS) {
     throw new Error('Media has too many chunks (max 10MB).');
   }
+
+  const headerPayload = {
+    id: mediaId,
+    channelCode: code,
+    senderId: cleanSenderId,
+    mimeType: cleanMime.slice(0, 100),
+    chunkCount: chunks.length,
+    totalBytes: bytes.length,
+    createdAt: serverTimestamp(),
+  };
+
+  const commitMediaViaRest = async (targetMediaId: string): Promise<void> => {
+    const projectId = firebaseConfig.projectId;
+    const databaseId = firebaseConfig.firestoreDatabaseId || '(default)';
+    const apiKey = firebaseConfig.apiKey;
+    const baseDocPath = `projects/${projectId}/databases/${databaseId}/documents`;
+    const commitUrl = `https://firestore.googleapis.com/v1/${baseDocPath}:commit?key=${encodeURIComponent(
+      apiKey
+    )}`;
+
+    const postCommit = async (body: unknown) => {
+      const res = await fetch(commitUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) {
+        const text = await res.text().catch(() => '');
+        throw new Error(text || `REST commit failed (${res.status})`);
+      }
+    };
+
+    await postCommit({
+      writes: [
+        {
+          update: {
+            name: `${baseDocPath}/channels/${code}/media/${targetMediaId}`,
+            fields: {
+              id: { stringValue: targetMediaId },
+              channelCode: { stringValue: code },
+              senderId: { stringValue: cleanSenderId },
+              mimeType: { stringValue: cleanMime.slice(0, 100) },
+              chunkCount: { integerValue: String(chunks.length) },
+              totalBytes: { integerValue: String(bytes.length) },
+            },
+          },
+          currentDocument: { exists: false },
+          updateTransforms: [
+            { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+          ],
+        },
+      ],
+    });
+
+    for (let idx = 0; idx < chunks.length; idx++) {
+      await postCommit({
+        writes: [
+          {
+            update: {
+              name: `${baseDocPath}/channels/${code}/media/${targetMediaId}/chunks/${idx}`,
+              fields: {
+                index: { integerValue: String(idx) },
+                channelCode: { stringValue: code },
+                mediaId: { stringValue: targetMediaId },
+                data: { stringValue: chunks[idx] },
+              },
+            },
+            currentDocument: { exists: false },
+          },
+        ],
+      });
+    }
+  };
 
   const headerRef = doc(db, 'channels', code, 'media', mediaId);
   const path = `channels/${code}/media/${mediaId}`;
   try {
-    await setDoc(headerRef, {
-      id: mediaId,
-      channelCode: code,
-      senderId: cleanSenderId,
-      mimeType: cleanMime.slice(0, 100),
-      chunkCount: chunks.length,
-      totalBytes: bytes.length,
-      createdAt: serverTimestamp(),
-    });
+    await setDoc(headerRef, headerPayload);
 
-    // Write chunks in small batches of 2 (~920KB per commit) with 1 retry so mobile data never times out
-    for (let i = 0; i < chunks.length; i += 2) {
-      const end = Math.min(i + 2, chunks.length);
-      const commitBatch = async () => {
-        const batch = writeBatch(db);
-        for (let idx = i; idx < end; idx++) {
-          batch.set(doc(db, 'channels', code, 'media', mediaId, 'chunks', String(idx)), {
-            index: idx,
-            channelCode: code,
-            mediaId,
-            data: chunks[idx],
-          });
-        }
-        await batch.commit();
+    // Commit 1 compact chunk (~294KB base64) at a time with retry so mobile WebView & 4G never hit 1MB batch limits
+    for (let idx = 0; idx < chunks.length; idx++) {
+      const chunkRef = doc(db, 'channels', code, 'media', mediaId, 'chunks', String(idx));
+      const chunkDoc = {
+        index: idx,
+        channelCode: code,
+        mediaId,
+        data: chunks[idx],
       };
       try {
-        await commitBatch();
+        await setDoc(chunkRef, chunkDoc);
       } catch {
-        await commitBatch();
+        await new Promise((r) => setTimeout(r, 250));
+        await setDoc(chunkRef, chunkDoc);
       }
     }
 
     const mediaUrl = `${FIRESTORE_MEDIA_PREFIX}${code}/${mediaId}`;
-    // Pre-cache in RAM + IndexedDB so sender and repeat opens never re-download from Firestore
     const objectUrl = URL.createObjectURL(params.blob);
     cloudMediaObjectUrlCache.set(mediaUrl, objectUrl);
     void writeCachedMediaBlob(mediaUrl, params.blob, cleanMime);
 
     return { mediaId, mediaUrl, mimeType: cleanMime };
   } catch (error) {
-    // Clean up orphaned media header if chunk upload failed
     void deleteDoc(headerRef).catch(() => {});
+
+    // Fall back to direct HTTPS Firestore REST :commit when WebChannel/IndexedDB cache stalls inside APK
+    const errText = (error instanceof Error ? error.message : String(error || '')).toLowerCase();
+    const isHardDeny =
+      isQuotaExceededError(error) ||
+      errText.includes('permission') ||
+      errText.includes('insufficient');
+    if (!isHardDeny) {
+      try {
+        const restMediaId = sanitizeDeviceGuestId(crypto.randomUUID());
+        await commitMediaViaRest(restMediaId);
+        const mediaUrl = `${FIRESTORE_MEDIA_PREFIX}${code}/${restMediaId}`;
+        const objectUrl = URL.createObjectURL(params.blob);
+        cloudMediaObjectUrlCache.set(mediaUrl, objectUrl);
+        void writeCachedMediaBlob(mediaUrl, params.blob, cleanMime);
+        return { mediaId: restMediaId, mediaUrl, mimeType: cleanMime };
+      } catch (restErr) {
+        handleFirestoreError(restErr, OperationType.WRITE, path);
+      }
+    }
+
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
@@ -692,7 +792,7 @@ export async function resolveCloudMediaUrl(
       query(
         collection(db, 'channels', code, 'media', mediaId, 'chunks'),
         orderBy('index', 'asc'),
-        limit(30)
+        limit(MAX_FIRESTORE_MEDIA_CHUNKS)
       )
     );
     if (chunksSnap.empty) {
@@ -738,7 +838,7 @@ export async function deleteSingleCloudMedia(channelCode: string, mediaId: strin
   if (!code || !cleanMediaId) return;
   try {
     const chunksSnap = await getDocs(
-      query(collection(db, 'channels', code, 'media', cleanMediaId, 'chunks'), limit(30))
+      query(collection(db, 'channels', code, 'media', cleanMediaId, 'chunks'), limit(MAX_FIRESTORE_MEDIA_CHUNKS))
     );
     recordFirestoreReadUnits(Math.max(1, chunksSnap.size));
     const batch = writeBatch(db);
@@ -822,6 +922,7 @@ export function subscribeToChannelRealtime(
           lastOfflineAt: online ? null : lastSeen,
           tabVisible: online,
           inChat: online,
+          typingUntilMs: typeof data.typingUntilMs === 'number' ? data.typingUntilMs : 0,
         };
       });
       callbacks.onMembers(list);

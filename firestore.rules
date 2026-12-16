@@ -69,19 +69,21 @@ service cloud.firestore {
         allow create: if isValidId(memberId)
           && isValidChannelCode(channelCode)
           && request.resource.data.keys().hasAll(['id', 'channelCode', 'guestName', 'online', 'joinedAt', 'lastSeenAt'])
-          && request.resource.data.keys().hasOnly(['id', 'channelCode', 'guestName', 'online', 'joinedAt', 'lastSeenAt'])
+          && request.resource.data.keys().hasOnly(['id', 'channelCode', 'guestName', 'online', 'joinedAt', 'lastSeenAt', 'typingUntilMs'])
           && request.resource.data.id == memberId
           && request.resource.data.channelCode == channelCode
           && request.resource.data.guestName is string && request.resource.data.guestName.size() >= 1 && request.resource.data.guestName.size() <= 30
           && request.resource.data.online is bool
+          && (!('typingUntilMs' in request.resource.data) || (request.resource.data.typingUntilMs is int && request.resource.data.typingUntilMs >= 0))
           && request.resource.data.joinedAt == request.time
           && request.resource.data.lastSeenAt == request.time
           && memberId in getAfter(/databases/$(database)/documents/channels/$(channelCode)).data.memberIds;
         allow update: if isValidId(memberId)
           && request.resource.data.guestName is string && request.resource.data.guestName.size() >= 1 && request.resource.data.guestName.size() <= 30
           && request.resource.data.online is bool
+          && (!('typingUntilMs' in request.resource.data) || (request.resource.data.typingUntilMs is int && request.resource.data.typingUntilMs >= 0))
           && request.resource.data.lastSeenAt == request.time
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['guestName', 'online', 'lastSeenAt'])
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['guestName', 'online', 'lastSeenAt', 'typingUntilMs'])
           && exists(/databases/$(database)/documents/channels/$(channelCode));
         allow delete: if isValidId(memberId) && exists(/databases/$(database)/documents/channels/$(channelCode));
       }
@@ -147,7 +149,7 @@ service cloud.firestore {
           && request.resource.data.channelCode == channelCode
           && request.resource.data.senderId is string && request.resource.data.senderId.size() >= 1 && request.resource.data.senderId.size() <= 64
           && request.resource.data.mimeType is string && request.resource.data.mimeType.size() >= 1 && request.resource.data.mimeType.size() <= 100
-          && request.resource.data.chunkCount is int && request.resource.data.chunkCount >= 1 && request.resource.data.chunkCount <= 30
+          && request.resource.data.chunkCount is int && request.resource.data.chunkCount >= 1 && request.resource.data.chunkCount <= 48
           && request.resource.data.totalBytes is int && request.resource.data.totalBytes >= 1 && request.resource.data.totalBytes <= 15728640
           && request.resource.data.createdAt == request.time
           && exists(/databases/$(database)/documents/channels/$(channelCode))
@@ -162,7 +164,7 @@ service cloud.firestore {
             && isValidChannelCode(channelCode)
             && request.resource.data.keys().hasAll(['index', 'channelCode', 'mediaId', 'data'])
             && request.resource.data.keys().hasOnly(['index', 'channelCode', 'mediaId', 'data'])
-            && request.resource.data.index is int && request.resource.data.index >= 0 && request.resource.data.index < 30
+            && request.resource.data.index is int && request.resource.data.index >= 0 && request.resource.data.index < 48
             && request.resource.data.channelCode == channelCode
             && request.resource.data.mediaId == mediaId
             && request.resource.data.data is string && request.resource.data.data.size() >= 1 && request.resource.data.data.size() <= 750000

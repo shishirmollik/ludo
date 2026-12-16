@@ -90,6 +90,10 @@
           "type": "string",
           "format": "date-time",
           "description": "Server timestamp of last seen presence."
+        },
+        "typingUntilMs": {
+          "type": "integer",
+          "description": "Epoch milliseconds until which the member is actively typing (0 when idle)."
         }
       },
       "required": ["id", "channelCode", "guestName", "online", "joinedAt", "lastSeenAt"]
@@ -224,7 +228,7 @@
         },
         "chunkCount": {
           "type": "integer",
-          "description": "Total number of base64 chunks (1..30)."
+          "description": "Total number of base64 chunks (1..48)."
         },
         "totalBytes": {
           "type": "integer",

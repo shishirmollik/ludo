@@ -34,6 +34,7 @@ export interface ChatMember {
   lastOfflineAt: number | null;
   tabVisible: boolean;
   inChat: boolean;
+  typingUntilMs?: number;
 }
 
 export interface PresenceLogEntry {
